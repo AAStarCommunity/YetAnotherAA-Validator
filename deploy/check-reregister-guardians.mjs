@@ -794,6 +794,481 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
   );
 }
 
+// --slot / --merge / KMS-signer cells (guardians export their DeployLive PoP one board at a time, the
+// BLS key sealed in a KMS TEE). A second fake chain answers like the one above (chain 1, no code at any
+// address, deployer nonce 5, pin block hash), and a mock KMS signer on 127.0.0.1 signs with a
+// throwaway test key exactly like signer/src does: POST /sign with X-Signer-Token, answering the
+// EIP-2537 G2 `signature` plus the compressed G1 `public_key`.
+{
+  const { bls12_381: bls } = await import("@noble/curves/bls12-381.js");
+  const { ethers } = await import("ethers");
+  const DST = "BLS_SIG_BLS12381G2_XMD:SHA-256_SSWU_RO_POP_";
+  const BH = "0x" + "22".repeat(32);
+  let chain2Requests = 0;
+  const chain2 = createServer((req, res) => {
+    chain2Requests++;
+    let body = "";
+    req.on("data", c => (body += c));
+    req.on("end", () => {
+      const one = q => {
+        const m = q?.method;
+        const prm = q?.params ?? [];
+        let result = null;
+        if (m === "eth_chainId") result = "0x1";
+        else if (m === "net_version") result = "1";
+        else if (m === "eth_blockNumber") result = "0x10";
+        else if (m === "eth_getCode") result = "0x";
+        else if (m === "eth_getTransactionCount") result = "0x5";
+        else if (m === "eth_getBlockByNumber")
+          result = {
+            number: prm[0],
+            hash: BH,
+            parentHash: "0x" + "33".repeat(32),
+            timestamp: "0x1",
+            nonce: "0x0000000000000000",
+            difficulty: "0x0",
+            gasLimit: "0x1c9c380",
+            gasUsed: "0x0",
+            miner: "0x" + "00".repeat(20),
+            extraData: "0x",
+            baseFeePerGas: "0x1",
+            transactions: [],
+          };
+        return { jsonrpc: "2.0", id: q?.id ?? 1, result };
+      };
+      let reply;
+      try {
+        const j = JSON.parse(body);
+        reply = Array.isArray(j) ? j.map(one) : one(j);
+      } catch {
+        reply = one(null);
+      }
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify(reply));
+    });
+  });
+  await new Promise(r => chain2.listen(0, "127.0.0.1", r));
+  const chainEnv = join(dir, "chain2.env");
+  writeFileSync(chainEnv, `RPC_URL=http://127.0.0.1:${chain2.address().port}\n`, { mode: 0o600 });
+  const src = join(dir, "BLSAggregator-kms.sol");
+  writeFileSync(
+    src,
+    `contract BLSAggregator {\n  bytes32 public constant DOMAIN_NAME = keccak256("Test.Domain");\n  bytes32 public constant TAG_POP = keccak256("Test.Pop");\n  function version() external pure returns (string memory) {\n    return "BLSAggregator-4.14.2";\n  }\n}\n`
+  );
+  const COMMIT = "ef".repeat(20);
+  const addr = n => "0x" + n.repeat(20);
+  const request = g => ({
+    schema: "deploylive-pop-request/1",
+    chainId: 1,
+    spCommit: COMMIT,
+    addresses: { BLSAggregator: addr("a1"), DVTValidator: addr("d1"), Registry: addr("e1") },
+    pin: { block: 7, blockHash: BH, senders: { deployer: { address: addr("0f"), nonce: 5 } } },
+    guardianCount: g,
+  });
+  const encG1 = p => {
+    const o = new Uint8Array(128),
+      a = p.toAffine();
+    const put = (v, at) => o.set(ethers.getBytes("0x" + v.toString(16).padStart(96, "0")), at);
+    put(a.x, 16);
+    put(a.y, 80);
+    return ethers.hexlify(o);
+  };
+  const encG2 = p => {
+    const o = new Uint8Array(256),
+      a = p.toAffine();
+    const put = (v, at) => o.set(ethers.getBytes("0x" + v.toString(16).padStart(96, "0")), at);
+    put(a.x.c0, 16);
+    put(a.x.c1, 80);
+    put(a.y.c0, 144);
+    put(a.y.c1, 208);
+    return ethers.hexlify(o);
+  };
+  // Three local-key node files (for the all-in-one export and the --slot splits) and one key-less
+  // KMS node file ({nodeName,nodeId,operator,publicKeyEip2537,signer:"kms"}, no privateKey).
+  const localNodes = [1, 2, 3].map(i => {
+    const sk = bls.utils.randomSecretKey(); // throwaway, generated per run
+    const f = join(dir, `kms_local_${i}.json`);
+    writeFileSync(
+      f,
+      JSON.stringify({
+        nodeName: `t${i}`,
+        operator: ethers.Wallet.createRandom().address,
+        privateKey: ethers.hexlify(sk),
+        publicKeyEip2537: encG1(bls.longSignatures.getPublicKey(sk)),
+      }),
+      { mode: 0o600 }
+    );
+    return f;
+  });
+  const KMS_SK = bls.utils.randomSecretKey();
+  const KMS_PK = bls.longSignatures.getPublicKey(KMS_SK);
+  const OTHER_SK = bls.utils.randomSecretKey();
+  const kmsNode = join(dir, "kms_node.json");
+  writeFileSync(
+    kmsNode,
+    JSON.stringify({
+      nodeName: "kms-board-1",
+      nodeId: ethers.keccak256(encG1(KMS_PK)),
+      operator: ethers.Wallet.createRandom().address,
+      publicKeyEip2537: encG1(KMS_PK),
+      signer: "kms",
+    }),
+    { mode: 0o600 }
+  );
+  const req3 = join(dir, "kms-req3.json");
+  writeFileSync(req3, JSON.stringify(request(3)));
+  const req1 = join(dir, "kms-req1.json");
+  writeFileSync(req1, JSON.stringify(request(1)));
+  const planArgs = (req, out, nodesArg, extra = []) => [
+    "--plan",
+    req,
+    "--sp-aggregator-source",
+    src,
+    "--sp-commit",
+    COMMIT,
+    "--nodes",
+    nodesArg,
+    "--env",
+    chainEnv,
+    "--chain-id",
+    "1",
+    "--export-pop",
+    out,
+    ...extra,
+  ];
+  const mergeArgs = (files, out) => [
+    "--merge",
+    files.join(","),
+    "--plan",
+    req3,
+    "--sp-aggregator-source",
+    src,
+    "--sp-commit",
+    COMMIT,
+    "--env",
+    chainEnv,
+    "--chain-id",
+    "1",
+    "--export-pop",
+    out,
+  ];
+
+  // The mock KMS TEE signer. Modes: good | otherkey | badsig | http500.
+  const KMS_TOKEN = "check-kms-token-7f3a9c";
+  let kmsMode = "good";
+  const kmsSeen = [];
+  const kms = createServer((req, res) => {
+    let body = "";
+    req.on("data", c => (body += c));
+    req.on("end", async () => {
+      kmsSeen.push({ url: req.url, token: req.headers["x-signer-token"], body });
+      try {
+        if (kmsMode === "http500") {
+          res.statusCode = 500;
+          res.end(JSON.stringify({ error: "kms exploded", token: KMS_TOKEN, echo: body }));
+          return;
+        }
+        if (req.url !== "/sign" || req.method !== "POST") {
+          res.statusCode = 404;
+          res.end("no");
+          return;
+        }
+        if (req.headers["x-signer-token"] !== KMS_TOKEN) {
+          res.statusCode = 401;
+          res.end(JSON.stringify({ error: "unauthorized " + KMS_TOKEN }));
+          return;
+        }
+        const { user_op_hash, node_id } = JSON.parse(body);
+        let sk = KMS_SK;
+        let bytes = ethers.getBytes(user_op_hash);
+        if (kmsMode === "otherkey") sk = OTHER_SK;
+        if (kmsMode === "badsig") {
+          bytes = ethers.getBytes(user_op_hash);
+          bytes[31] ^= 1; // sign a different digest: right key, wrong signature
+        }
+        const msg = await bls.G2.hashToCurve(bytes, { DST });
+        const sig = bls.longSignatures.sign(msg, sk);
+        const pk = bls.longSignatures.getPublicKey(sk);
+        res.setHeader("content-type", "application/json");
+        res.end(
+          JSON.stringify({
+            signature: encG2(sig),
+            signature_compact: sig.toHex(true),
+            public_key: pk.toHex(true),
+          })
+        );
+      } catch (e) {
+        res.statusCode = 500;
+        res.end("kms error");
+      }
+    });
+  });
+  await new Promise(r => kms.listen(0, "127.0.0.1", r));
+  const kmsUrl = `http://127.0.0.1:${kms.address().port}`;
+  const kmsEnv = { RUST_SIGNER_URL: kmsUrl, RUST_SIGNER_TOKEN: KMS_TOKEN };
+
+  // ---- kms happy path (guardianCount 1, one key-less node file) --------------------------------
+  kmsMode = "good";
+  kmsSeen.length = 0;
+  const kmsOut = join(dir, "kms-out.json");
+  const rk = await run(planArgs(req1, kmsOut, kmsNode), kmsEnv);
+  let kmsExport = null;
+  try {
+    kmsExport = JSON.parse(readFileSync(kmsOut, "utf8"));
+  } catch {
+    kmsExport = null;
+  }
+  let kmsOk = false;
+  let kmsDetail = `status ${rk.status} ${rk.stderr.trim().split("\n").slice(-1)[0]}`;
+  if (rk.status === 0 && kmsExport) {
+    const iface = new ethers.Interface([
+      "function registerBLSPublicKey(address validator, (bytes32,bytes32,bytes32,bytes32) key, uint8 slot, (bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32) pop)",
+    ]);
+    const d = iface.decodeFunctionData("registerBLSPublicKey", kmsExport.pop[0].calldata);
+    const b1 = ethers.getBytes(ethers.concat([...d[1]]));
+    const pkPt = bls.G1.Point.fromAffine({
+      x: BigInt(ethers.hexlify(b1.slice(16, 64))),
+      y: BigInt(ethers.hexlify(b1.slice(80, 128))),
+    });
+    const b2 = ethers.getBytes(ethers.concat([...d[3]]));
+    const w = at => BigInt(ethers.hexlify(b2.slice(at, at + 48)));
+    const sigPt = bls.G2.Point.fromAffine({
+      x: { c0: w(16), c1: w(80) },
+      y: { c0: w(144), c1: w(208) },
+    });
+    const mp = await bls.G2.hashToCurve(ethers.getBytes(kmsExport.popContext.popDigests[0]), {
+      DST,
+    });
+    const sent = kmsSeen.length === 1 ? JSON.parse(kmsSeen[0].body) : {};
+    kmsOk =
+      bls.longSignatures.verify(sigPt, mp, pkPt) &&
+      kmsSeen.length === 1 &&
+      kmsSeen[0].url === "/sign" &&
+      kmsSeen[0].token === KMS_TOKEN &&
+      sent.user_op_hash === kmsExport.popContext.popDigests[0] &&
+      sent.node_id === JSON.parse(readFileSync(kmsNode, "utf8")).nodeId;
+    kmsDetail = `kms requests ${kmsSeen.length}, pairing ${bls.longSignatures.verify(sigPt, mp, pkPt)}`;
+  }
+  cell(
+    "kms: happy path — the board's KMS signs its own PoP (token header, user_op_hash == popDigest, pairing verifies)",
+    kmsOk,
+    kmsDetail
+  );
+  const kmsOutText = rk.stdout + rk.stderr;
+  cell(
+    "kms: neither the token nor the raw response body appears in the output",
+    !kmsOutText.includes(KMS_TOKEN) &&
+      !kmsOutText.includes("signature_compact") &&
+      !kmsOutText.includes('"signature"'),
+    (kmsOutText.match(new RegExp(KMS_TOKEN, "i")) ?? [""])[0]
+  );
+
+  // ---- kms refusals -----------------------------------------------------------------------------
+  kmsMode = "otherkey";
+  const ro = await run(planArgs(req1, join(dir, "kms-other.json"), kmsNode), kmsEnv);
+  cell(
+    "kms: a response public_key that is not the node file's key is refused (KMS holds a different key)",
+    ro.status === 1 && /KMS holds a different key/.test(ro.stderr),
+    ro.stderr.trim().split("\n").slice(-1)[0]
+  );
+  kmsMode = "badsig";
+  const rb = await run(planArgs(req1, join(dir, "kms-badsig.json"), kmsNode), kmsEnv);
+  cell(
+    "kms: a signature that fails the pairing check is refused",
+    rb.status === 1 && /fails the pairing check/.test(rb.stderr),
+    rb.stderr.trim().split("\n").slice(-1)[0]
+  );
+  kmsMode = "good";
+  const seenBefore = kmsSeen.length;
+  const rn = await run(planArgs(req1, join(dir, "kms-ext.json"), kmsNode), {
+    RUST_SIGNER_URL: "http://192.0.2.1:3100",
+    RUST_SIGNER_TOKEN: KMS_TOKEN,
+  });
+  cell(
+    "kms: a non-loopback RUST_SIGNER_URL is refused before any request is made",
+    rn.status === 1 &&
+      /host must be 127\.0\.0\.1 or localhost/.test(rn.stderr) &&
+      kmsSeen.length === seenBefore,
+    rn.stderr.trim().split("\n").slice(-1)[0]
+  );
+  kmsMode = "http500";
+  const r5 = await run(planArgs(req1, join(dir, "kms-500.json"), kmsNode), kmsEnv);
+  cell(
+    "kms: an HTTP error prints the status only — the token and the echoed body stay out of the output",
+    r5.status === 1 &&
+      /KMS signer answered HTTP 500/.test(r5.stderr) &&
+      !(r5.stdout + r5.stderr).includes(KMS_TOKEN) &&
+      !(r5.stdout + r5.stderr).includes("kms exploded"),
+    r5.stderr.trim().split("\n").slice(-1)[0]
+  );
+  kmsMode = "good";
+  // A node file with both privateKey and signer, or with neither, is refused.
+  const bothNode = join(dir, "both_node.json");
+  writeFileSync(
+    bothNode,
+    JSON.stringify({
+      nodeName: "both",
+      operator: ethers.Wallet.createRandom().address,
+      publicKeyEip2537: encG1(KMS_PK),
+      privateKey: ethers.hexlify(KMS_SK),
+      signer: "kms",
+    }),
+    { mode: 0o600 }
+  );
+  const neitherNode = join(dir, "neither_node.json");
+  writeFileSync(
+    neitherNode,
+    JSON.stringify({
+      nodeName: "neither",
+      operator: ethers.Wallet.createRandom().address,
+      publicKeyEip2537: encG1(KMS_PK),
+    }),
+    { mode: 0o600 }
+  );
+  const rBoth = await run(planArgs(req1, join(dir, "both-out.json"), bothNode), kmsEnv);
+  const rNeither = await run(planArgs(req1, join(dir, "neither-out.json"), neitherNode), kmsEnv);
+  cell(
+    "kms: a node file with both privateKey and signer, or with neither, is refused",
+    rBoth.status === 1 &&
+      /both "privateKey" and "signer"/.test(rBoth.stderr) &&
+      rNeither.status === 1 &&
+      /needs "privateKey" or "signer":"kms"/.test(rNeither.stderr),
+    `${rBoth.stderr.trim().split("\n").slice(-1)[0]} | ${rNeither.stderr.trim().split("\n").slice(-1)[0]}`
+  );
+
+  // ---- --slot partials + all-in-one + merge ------------------------------------------------------
+  const fullOut = join(dir, "full.json");
+  const rf = await run(planArgs(req3, fullOut, localNodes.join(",")));
+  let full = null;
+  try {
+    full = JSON.parse(readFileSync(fullOut, "utf8"));
+  } catch {
+    full = null;
+  }
+  const partials = [];
+  for (let i = 1; i <= 3; i++) {
+    const out = join(dir, `part_${i}.json`);
+    const r = await run(planArgs(req3, out, localNodes[i - 1], ["--slot", String(i)]));
+    let p = null;
+    try {
+      p = JSON.parse(readFileSync(out, "utf8"));
+    } catch {
+      p = null;
+    }
+    partials.push({ file: out, status: r.status, p, stderr: r.stderr });
+  }
+  const p2 = partials[1].p ?? {};
+  const baseOfFull = full ? { ...full.popContext } : {};
+  if (baseOfFull) delete baseOfFull.popDigests;
+  cell(
+    "--slot: the partial is dvt-pop-partial/1 and carries the all-in-one export's entry, digest and context base",
+    rf.status === 0 &&
+      full !== null &&
+      partials.every(x => x.status === 0 && x.p !== null) &&
+      p2.schema === "dvt-pop-partial/1" &&
+      p2.slot === 2 &&
+      p2.guardianCount === 3 &&
+      Object.keys(p2.entry ?? {}).join() ===
+        "validator,slot,calldata,aggregator,pinBlockHash,domainSeparator" &&
+      JSON.stringify(p2.entry) === JSON.stringify(full.pop[1]) &&
+      p2.popDigest === full.popContext.popDigests[1] &&
+      p2.aggregatorSourceVersion === full.aggregatorSourceVersion &&
+      JSON.stringify(p2.popContextBase) === JSON.stringify(baseOfFull),
+    partials.map(x => `${x.status}:${x.stderr.trim().split("\n").slice(-1)[0]}`).join(" | ")
+  );
+  const rSlot4 = await run(planArgs(req3, join(dir, "slot4.json"), localNodes[0], ["--slot", "4"]));
+  const rSlot2nodes = await run(
+    planArgs(req3, join(dir, "slot2n.json"), localNodes.join(","), ["--slot", "1"])
+  );
+  cell(
+    "--slot: N beyond guardianCount, or more than one --nodes file, is refused",
+    rSlot4.status === 1 &&
+      /--slot 4 is not in 1\.\.3/.test(rSlot4.stderr) &&
+      rSlot2nodes.status === 1 &&
+      /--slot takes exactly one --nodes file/.test(rSlot2nodes.stderr),
+    `${rSlot4.stderr.trim().split("\n").slice(-1)[0]} | ${rSlot2nodes.stderr.trim().split("\n").slice(-1)[0]}`
+  );
+
+  const merged = join(dir, "merged.json");
+  const chain2Before = chain2Requests;
+  const rm = await run(
+    mergeArgs(
+      partials.map(x => x.file),
+      merged
+    )
+  );
+  cell(
+    "split+merge: three --slot runs + --merge == the all-in-one export, byte for byte, with no RPC",
+    rm.status === 0 &&
+      chain2Requests === chain2Before &&
+      readFileSync(merged).equals(readFileSync(fullOut)),
+    `status ${rm.status}, chain requests during merge ${chain2Requests - chain2Before}, ${rm.stderr.trim().split("\n").slice(-1)[0]}`
+  );
+
+  // ---- merge refusals ---------------------------------------------------------------------------
+  const flipLast = s => s.slice(0, -1) + (s.endsWith("0") ? "1" : "0");
+  const tamper = (srcFile, mut) => {
+    const f = join(dir, `tamper-${Math.random().toString(36).slice(2)}.json`);
+    const j = JSON.parse(readFileSync(srcFile, "utf8"));
+    mut(j);
+    writeFileSync(f, JSON.stringify(j));
+    return f;
+  };
+  const mergeCases = [
+    [
+      "duplicate slot",
+      [partials[0].file, partials[0].file, partials[1].file],
+      /slots must be exactly 1\.\.3 each once/,
+    ],
+    [
+      "missing slot",
+      [partials[0].file, partials[1].file],
+      /slots must be exactly 1\.\.3 each once/,
+    ],
+    [
+      "context mismatch",
+      [
+        tamper(partials[0].file, j => (j.popContextBase.chainId = 999)),
+        partials[1].file,
+        partials[2].file,
+      ],
+      /popContextBase differs/,
+    ],
+    [
+      "tampered signature",
+      [
+        partials[0].file,
+        tamper(partials[1].file, j => (j.entry.calldata = flipLast(j.entry.calldata))),
+        partials[2].file,
+      ],
+      /pairing check|do not decode/,
+    ],
+    [
+      "tampered digest",
+      [
+        partials[0].file,
+        partials[1].file,
+        tamper(partials[2].file, j => (j.popDigest = flipLast(j.popDigest))),
+      ],
+      /recomputed from the entry/,
+    ],
+  ];
+  const badMerges = [];
+  for (const [name, files, want] of mergeCases) {
+    const r = await run(mergeArgs(files, join(dir, "m-bad.json")));
+    if (!(r.status === 1 && want.test(r.stderr)))
+      badMerges.push(`${name}: ${r.stderr.trim().split("\n").slice(-1)[0]}`);
+  }
+  cell(
+    "merge: duplicate slot, missing slot, context mismatch, tampered signature and tampered digest are all refused",
+    badMerges.length === 0,
+    badMerges.join(" | ")
+  );
+
+  chain2.close();
+  kms.close();
+}
+
 server.close();
 rmSync(dir, { recursive: true, force: true });
 console.log(`\n${pass} passed, ${fail} failed`);
