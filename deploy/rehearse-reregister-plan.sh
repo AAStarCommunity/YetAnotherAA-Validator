@@ -15,6 +15,19 @@
 #   EXPECT_VERSIONS  "BLSAggregator-<x>,DVTValidator-<y>"; must equal the version() strings in those
 #              two sources, and both generations deployed by the rehearsal must report exactly these.
 #   PORT       anvil port (default 18645; must be free).
+#   ANVIL_HOST host in the RPC URL (default 127.0.0.1). Only 127.0.0.1 or localhost. anvil is not
+#              passed --host, so it keeps its loopback bind; this never listens on another address.
+#   SPLIT=1    fresh mode only. Instead of one all-in-one export: three `--slot N` exports, then
+#              `--merge` with a required `--roster` (dvt-guardian-roster/1 built from the guardians'
+#              public identities), then the all-in-one export again. The merged file must match it
+#              (cmp). A roster whose slots 2 and 3 are swapped must be refused.
+#   KMS_SLOT1_HOOK  fresh mode only; implies SPLIT=1. Executable called as
+#              hook <pop-request.json> <BLSAggregator.sol> <sp-commit> <rpc-url> <out-partial.json>
+#              for the slot-1 partial, and separately as `hook --identity` (one JSON line
+#              {"nodeId","operator","publicKeyEip2537"}). That line, not the partial, is slot 1 of
+#              the roster and the read-back's expected identity. No slot-1 node file is written, so
+#              there is no all-in-one cmp and no post-A10 --deployment run. A10 sends and the
+#              read-back still run.
 # A run rewrites SP_DIR/deployments/config.anvil.json (forge script). With a git checkout, restore it
 # before the next run, or the clean-checkout check stops it (clestons #444).
 # The three guardian BLS keys are generated fresh inside the run's temporary directory, so no real
@@ -30,6 +43,9 @@
 #                DeployAnvil, revert), export from a deploylive-pop-request/1, refuse a wrong schema and a
 #                wrong guardianCount, deploy again, require deployed == predicted == popContext, then the
 #                same A10 assertions, sends, read-back and --deployment steps as `good`. Exit 0.
+#                SPLIT=1 replaces that one export with per-slot exports plus --merge --roster
+#                (then cmp). KMS_SLOT1_HOOK does the same with an external slot 1, and skips the
+#                post-A10 --deployment steps. See the header.
 #   nonce-moved  the deployer sends one unplanned transaction after the export. The re-export must stop
 #                on the nonce check and the address assertion must stop the send: exit 3.
 set -euo pipefail
@@ -37,12 +53,29 @@ set -euo pipefail
 [ -z "${NODES_DIR:-}" ] || { echo "NODES_DIR is no longer accepted: keys are generated per run"; exit 1; }
 PORT=${PORT:-18645}
 MODE=${1:-good}
+# KMS_SLOT1_HOOK implies the split export. Both are fresh-only; any other mode keeps today's path.
+if [ -n "${KMS_SLOT1_HOOK:-}" ]; then
+  [ -x "$KMS_SLOT1_HOOK" ] || { echo "KMS_SLOT1_HOOK is not an executable file"; exit 1; }
+  SPLIT=1
+fi
+if [ -n "${SPLIT:-}" ] && [ "$SPLIT" != 1 ]; then
+  echo "SPLIT must be unset or 1"; exit 1
+fi
+if [ "${SPLIT:-}" = 1 ] && [ "$MODE" != fresh ]; then
+  echo "SPLIT is only valid in fresh mode"; exit 1
+fi
+KMS_SLOT1_PUB=
 WT=$(cd "$(dirname "$0")/.." && pwd)
 B=$(mktemp -d "${TMPDIR:-/tmp}/rehearse-reregister.XXXXXX")
 C=${CAST:-$(command -v cast || echo "$HOME/.foundry/bin/cast")}
 ANVIL=${ANVIL:-$(command -v anvil || echo "$HOME/.foundry/bin/anvil")}
 FORGE=${FORGE:-$(command -v forge || echo "$HOME/.foundry/bin/forge")}
-R=http://127.0.0.1:$PORT
+ANVIL_HOST=${ANVIL_HOST:-127.0.0.1}
+case "$ANVIL_HOST" in
+  127.0.0.1|localhost) ;;
+  *) echo "ANVIL_HOST must be 127.0.0.1 or localhost"; exit 1 ;;
+esac
+R="http://${ANVIL_HOST}:${PORT}"
 # anvil's well-known account 0, chain 31337 only.
 K0=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
 D=0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
@@ -115,7 +148,11 @@ NODES_DIR=$B/nodes
 NODES="$NODES_DIR/node_test_1.json,$NODES_DIR/node_test_2.json,$NODES_DIR/node_test_3.json"
 ( umask 077; printf 'RPC_URL=%s\n' "$R" > "$B/anvil.env" )
 # Fresh throwaway guardians: random BLS keys and random, never-funded validator addresses.
-( umask 077; mkdir -p "$NODES_DIR" && cd "$WT" && node --input-type=module - "$NODES_DIR" <<'JS'
+# KMS_SLOT1_HOOK: slot 1's key stays outside this process, so no node_test_1.json is written.
+# Default (no hook) passes only the directory, same as before.
+GEN_ARGS=("$NODES_DIR")
+if [ -n "${KMS_SLOT1_HOOK:-}" ]; then GEN_ARGS=("$NODES_DIR" 2); fi
+( umask 077; mkdir -p "$NODES_DIR" && cd "$WT" && node --input-type=module - "${GEN_ARGS[@]}" <<'JS'
 import { bls12_381 as bls } from "@noble/curves/bls12-381.js";
 import { ethers } from "ethers";
 import { writeFileSync } from "fs";
@@ -125,7 +162,12 @@ const enc = p => {
   o.set(ethers.getBytes("0x" + a.y.toString(16).padStart(96, "0")), 80);
   return ethers.hexlify(o);
 };
-for (let i = 1; i <= 3; i++) {
+const from = process.argv.length > 3 ? Number(process.argv[3]) : 1;
+if (!Number.isInteger(from) || from < 1 || from > 3) {
+  console.log("FAIL: guardian generation start is not 1..3");
+  process.exit(1);
+}
+for (let i = from; i <= 3; i++) {
   const sk = bls.utils.randomSecretKey();
   writeFileSync(`${process.argv[2]}/node_test_${i}.json`, JSON.stringify({
     nodeName: `rehearsal-${i}`, operator: ethers.Wallet.createRandom().address, slot: i,
@@ -144,6 +186,7 @@ check_versions() { # $1 aggregator  $2 dvtValidator  $3 label
 }
 
 lsof -nP -iTCP:"$PORT" -sTCP:LISTEN >/dev/null && { echo "port $PORT is busy"; exit 1; }
+# No --host: anvil's default bind is loopback. ANVIL_HOST is only the URL above, and only a loopback name.
 "$ANVIL" --port "$PORT" --chain-id 31337 --hardfork prague --code-size-limit 100000 --silent > "$B/anvil.log" 2>&1 &
 APID=$!
 trap 'kill $APID 2>/dev/null || true' EXIT
@@ -178,10 +221,77 @@ json.dump({"schema": schema, "chainId": 31337, "spCommit": commit,
            "guardianCount": int(gc)}, open(out, "w"), indent=2)
 PY
 }
-fresh_export() { # $1 request  $2 output
+fresh_export() { # $1 request  $2 output  — all-in-one, three node files
   ( cd "$WT" && env -u SEPOLIA_RPC_URL node deploy/reregister-guardians.mjs --env "$B/anvil.env" \
       --chain-id 31337 --plan "$1" --sp-aggregator-source "$SRC" --sp-commit "$SP_COMMIT" \
       --nodes "$NODES" --export-pop "$2" )
+}
+fresh_slot_export() { # $1 request  $2 one node file  $3 slot  $4 partial output
+  ( cd "$WT" && env -u SEPOLIA_RPC_URL node deploy/reregister-guardians.mjs --env "$B/anvil.env" \
+      --chain-id 31337 --plan "$1" --sp-aggregator-source "$SRC" --sp-commit "$SP_COMMIT" \
+      --nodes "$2" --slot "$3" --export-pop "$4" )
+}
+# No --env and no --chain-id: --merge checks the partials locally and must not dial an RPC.
+# --roster is required: the guardians' reported identities (dvt-guardian-roster/1). Drop
+# DVT_ENV_FILE too, so the tool cannot fall back to an env file that names a real RPC.
+fresh_merge() { # $1 request  $2 comma-separated partials  $3 roster  $4 output
+  ( cd "$WT" && env -u SEPOLIA_RPC_URL -u DVT_ENV_FILE node deploy/reregister-guardians.mjs \
+      --plan "$1" --sp-aggregator-source "$SRC" --sp-commit "$SP_COMMIT" \
+      --merge "$2" --roster "$3" --export-pop "$4" )
+}
+# Public identities only (operator, publicKeyEip2537). Slot 1 is $4 when that file is non-empty
+# (the KMS hook's --identity line); otherwise node_test_1. Slots 2 and 3 are the generated node
+# files. $3 is the same roster with slots 2 and 3 swapped, which --merge must refuse.
+write_roster() { # $1 request  $2 roster out  $3 swapped out  $4 slot-1 identity json or empty
+  python3 - "$1" "$2" "$3" "$NODES_DIR" "$4" <<'PY'
+import json, sys
+req_path, roster_path, swapped_path, nodes, slot1 = sys.argv[1:]
+req = json.load(open(req_path))
+chain_id = req["chainId"]
+if isinstance(chain_id, bool) or not isinstance(chain_id, int):
+    raise SystemExit("FAIL: request chainId is not an integer")
+
+def load_json(path):
+    raw = open(path).read().strip()
+    try:
+        n = json.loads(raw)
+    except json.JSONDecodeError:
+        raise SystemExit("FAIL: %s is not one JSON value" % path)
+    if not isinstance(n, dict):
+        raise SystemExit("FAIL: %s is not a JSON object" % path)
+    return n
+
+def fields(path, want_node_id):
+    n = load_json(path)
+    if want_node_id and (not isinstance(n.get("nodeId"), str) or n["nodeId"] == ""):
+        raise SystemExit("FAIL: %s identity has no nodeId" % path)
+    op, pk = n.get("operator"), n.get("publicKeyEip2537")
+    if not isinstance(op, str) or not isinstance(pk, str) or not op or not pk:
+        raise SystemExit("FAIL: %s has no operator or publicKeyEip2537" % path)
+    return op, pk
+
+if slot1:
+    op, pk = fields(slot1, True)
+else:
+    op, pk = fields("%s/node_test_1.json" % nodes, False)
+guardians = [{"slot": 1, "operator": op, "publicKeyEip2537": pk}]
+for i in (2, 3):
+    op, pk = fields("%s/node_test_%d.json" % (nodes, i), False)
+    guardians.append({"slot": i, "operator": op, "publicKeyEip2537": pk})
+doc = {"schema": "dvt-guardian-roster/1", "chainId": chain_id, "guardians": guardians}
+with open(roster_path, "w") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+swapped = json.loads(json.dumps(doc))
+a, b = swapped["guardians"][1], swapped["guardians"][2]
+if a["slot"] != 2 or b["slot"] != 3:
+    raise SystemExit("FAIL: roster slots are not 1,2,3")
+a["operator"], b["operator"] = b["operator"], a["operator"]
+a["publicKeyEip2537"], b["publicKeyEip2537"] = b["publicKeyEip2537"], a["publicKeyEip2537"]
+with open(swapped_path, "w") as f:
+    json.dump(swapped, f, indent=2)
+    f.write("\n")
+PY
 }
 fresh_must_stop() { # $1 what  $2 pattern  $3 request
   local out
@@ -190,11 +300,63 @@ fresh_must_stop() { # $1 what  $2 pattern  $3 request
   echo "$1: stopped (expected)"
 }
 write_request "$B/request.json" deploylive-pop-request/1 3
-fresh_export "$B/request.json" "$B/plan-pop.json"
-write_request "$B/request-bad-schema.json" deploylive-pop-request/2 3
-fresh_must_stop "another schema" 'is not "deploylive-pop-request/1"' "$B/request-bad-schema.json"
-write_request "$B/request-2.json" deploylive-pop-request/1 2
-fresh_must_stop "guardianCount 2 with 3 node files" "guardianCount is 2, --nodes names 3" "$B/request-2.json"
+if [ "${SPLIT:-}" = 1 ]; then
+  parts=""
+  for i in 1 2 3; do
+    part=$B/partial-$i.json
+    if [ "$i" = 1 ] && [ -n "${KMS_SLOT1_HOOK:-}" ]; then
+      # Slot 1 signs in the hook's KMS. Args are the request, the aggregator source, the commit,
+      # this anvil's RPC URL, and the partial path the hook writes.
+      "$KMS_SLOT1_HOOK" "$B/request.json" "$SRC" "$SP_COMMIT" "$R" "$part"
+      [ -s "$part" ] || { echo "FAIL: KMS hook wrote no slot-1 partial"; exit 1; }
+    else
+      fresh_slot_export "$B/request.json" "$NODES_DIR/node_test_$i.json" "$i" "$part"
+    fi
+    if [ -n "$parts" ]; then parts="$parts,$part"; else parts=$part; fi
+  done
+  if [ -n "${KMS_SLOT1_HOOK:-}" ]; then
+    # Slot 1's reported identity. A separate --identity call: not decoded from the partial.
+    KMS_SLOT1_PUB=$B/kms-slot1-public.json
+    "$KMS_SLOT1_HOOK" --identity > "$KMS_SLOT1_PUB"
+    [ -s "$KMS_SLOT1_PUB" ] || { echo "FAIL: KMS hook --identity printed nothing"; exit 1; }
+    # Pin the intended board independently of the hook (Codex R2): KMS_SLOT1_OPERATOR, when set, must match.
+    if [ -n "${KMS_SLOT1_OPERATOR:-}" ]; then
+      python3 -c 'import json,sys; o=json.load(open(sys.argv[1]))["operator"]; sys.exit(0 if o.lower()==sys.argv[2].lower() else 1)' \
+        "$KMS_SLOT1_PUB" "$KMS_SLOT1_OPERATOR" || { echo "FAIL: KMS hook board is not KMS_SLOT1_OPERATOR"; exit 1; }
+      echo "kms slot 1: identity matches KMS_SLOT1_OPERATOR"
+    fi
+    write_roster "$B/request.json" "$B/roster.json" "$B/roster-swapped.json" "$KMS_SLOT1_PUB"
+  else
+    write_roster "$B/request.json" "$B/roster.json" "$B/roster-swapped.json" ""
+  fi
+  fresh_merge "$B/request.json" "$parts" "$B/roster.json" "$B/plan-pop.json"
+  if fresh_merge "$B/request.json" "$parts" "$B/roster-swapped.json" "$B/merge-swapped.json"; then
+    echo "FAIL: merge accepted a roster with slots 2 and 3 swapped"
+    exit 1
+  fi
+  echo "split: roster with slots 2 and 3 swapped refused"
+  if [ -n "${KMS_SLOT1_HOOK:-}" ]; then
+    echo "kms slot 1: partial from hook; identity from --identity; all-in-one comparison skipped"
+  else
+    fresh_export "$B/request.json" "$B/plan-pop-all.json"
+    if ! cmp -s "$B/plan-pop.json" "$B/plan-pop-all.json"; then
+      echo "FAIL: merged export differs from the all-in-one export"
+      exit 1
+    fi
+    echo "split: merged export == all-in-one"
+  fi
+else
+  fresh_export "$B/request.json" "$B/plan-pop.json"
+fi
+if [ -n "${KMS_SLOT1_HOOK:-}" ]; then
+  # Those checks are all-in-one exports. There is no slot-1 node file to give them.
+  echo "kms slot 1: all-in-one refusal checks skipped (no slot-1 node file)"
+else
+  write_request "$B/request-bad-schema.json" deploylive-pop-request/2 3
+  fresh_must_stop "another schema" 'is not "deploylive-pop-request/1"' "$B/request-bad-schema.json"
+  write_request "$B/request-2.json" deploylive-pop-request/1 2
+  fresh_must_stop "guardianCount 2 with 3 node files" "guardianCount is 2, --nodes names 3" "$B/request-2.json"
+fi
 # 3. DeployLive stand-in: the same DeployAnvil, from the same nonce, lands at the predicted addresses.
 ( cd "$SP_DIR" && LOCAL_DEV_GOVERNANCE_ACK=true "$FORGE" script "contracts/script/v3/DeployAnvil.s.sol:DeployAnvil" \
     --rpc-url "$R" --broadcast --slow --disable-code-size-limit --timeout 300 --non-interactive \
@@ -202,16 +364,19 @@ fresh_must_stop "guardianCount 2 with 3 node files" "guardianCount is 2, --nodes
 NAGG=$(jget "$CFG" blsAggregator); NDVT=$(jget "$CFG" dvtValidator); REG=$(jget "$CFG" registry)
 check_versions "$NAGG" "$NDVT" "fresh stack"
 # Once deployed, the same request must be refused: the predicted addresses have code now.
-fresh_must_stop "the request after the deploy" "already has code" "$B/request.json"
-# Only the Registry has code (aggregator and DVTValidator are never-used addresses): still refused.
-python3 - "$B/request.json" "$B/request-reg-only.json" <<'PY'
+# KMS slot 1 has no node file, so these all-in-one refusal checks are skipped with the others above.
+if [ -z "${KMS_SLOT1_HOOK:-}" ]; then
+  fresh_must_stop "the request after the deploy" "already has code" "$B/request.json"
+  # Only the Registry has code (aggregator and DVTValidator are never-used addresses): still refused.
+  python3 - "$B/request.json" "$B/request-reg-only.json" <<'PY'
 import json, sys
 r = json.load(open(sys.argv[1]))
 r["addresses"]["BLSAggregator"] = "0x" + "a1" * 20
 r["addresses"]["DVTValidator"] = "0x" + "d1" * 20
 json.dump(r, open(sys.argv[2], "w"))
 PY
-fresh_must_stop "a request whose Registry alone has code" "Registry (fresh deploy)" "$B/request-reg-only.json"
+  fresh_must_stop "a request whose Registry alone has code" "Registry (fresh deploy)" "$B/request-reg-only.json"
+fi
 # 4. A10-equivalent for the fresh shape: every deployed address == the request == popContext.
 python3 - "$B/plan-pop.json" "$B/request.json" "$NAGG" "$NDVT" "$REG" <<'PY'
 import json, sys
@@ -314,9 +479,9 @@ esac
 fi
 
 # ---- A10-equivalent pre-send assertions: keys, on-chain domainSeparator and popDigest == export ------
-python3 - "$C" "$R" "$NAGG" "$B/plan-pop.json" "$NODES_DIR" <<'PY'
+python3 - "$C" "$R" "$NAGG" "$B/plan-pop.json" "$NODES_DIR" "$KMS_SLOT1_PUB" <<'PY'
 import json, os, subprocess, sys
-C, R, AGG, pop_file, nodes = sys.argv[1:]
+C, R, AGG, pop_file, nodes, slot1_pub = sys.argv[1:]
 call = lambda *a: subprocess.check_output([C, "call", AGG, *a, "--rpc-url", R], text=True).strip()
 # Explicit checks, not `assert`: PYTHONOPTIMIZE would strip asserts (Codex round 3, M3).
 def need(ok, what):
@@ -334,8 +499,12 @@ for e in p["pop"]:
 ds = call("domainSeparator()(bytes32)")
 need(all(e["domainSeparator"].lower() == ds.lower() for e in p["pop"]), "domainSeparator differs")
 print("domainSeparator on-chain == export")
+def load_guardian(slot):
+    # KMS slot 1 has no node file. slot1_pub is the hook's --identity line, not the partial.
+    path = slot1_pub if slot1_pub and slot == 1 else "%s/node_test_%d.json" % (nodes, slot)
+    return json.load(open(path))
 for i, e in enumerate(p["pop"]):
-    n = json.load(open("%s/node_test_%d.json" % (nodes, e["slot"]))); w = n["publicKeyEip2537"][2:]
+    n = load_guardian(e["slot"]); w = n["publicKeyEip2537"][2:]
     key = "(%s)" % ",".join("0x" + w[j:j + 64] for j in range(0, 256, 64))
     d = call("popDigest(address,(bytes32,bytes32,bytes32,bytes32))(bytes32)", n["operator"], key)
     need(d.lower() == ctx["popDigests"][i].lower(), "popDigest differs for slot %d" % e["slot"])
@@ -350,13 +519,14 @@ for CD in $(python3 -c "import json,sys;[print(e['calldata']) for e in json.load
 done
 
 # ---- read-back ----------------------------------------------------------------------------------------
-python3 - "$C" "$R" "$NAGG" "$NODES_DIR" <<'PY'
+python3 - "$C" "$R" "$NAGG" "$NODES_DIR" "$KMS_SLOT1_PUB" <<'PY'
 import json, subprocess, sys
-C, R, AGG, nodes = sys.argv[1:]
+C, R, AGG, nodes, slot1_pub = sys.argv[1:]
 call = lambda *a: subprocess.check_output([C, "call", AGG, *a, "--rpc-url", R], text=True).strip()
 ok = True
 for i in (1, 2, 3):
-    n = json.load(open("%s/node_test_%d.json" % (nodes, i)))
+    path = slot1_pub if slot1_pub and i == 1 else "%s/node_test_%d.json" % (nodes, i)
+    n = json.load(open(path))
     out = call("getBLSPublicKey(address)((bytes32,bytes32,bytes32,bytes32),uint8,bool)", n["operator"]).split("\n")
     key = "".join(x[2:] for x in out[0].strip("()").replace(" ", "").split(","))
     good = (key.lower() == n["publicKeyEip2537"][2:].lower() and out[1] == str(i) and out[2] == "true"
@@ -366,6 +536,12 @@ for i in (1, 2, 3):
     print("read-back slot %d: %s" % (i, "OK" if good else "BAD"))
 sys.exit(0 if ok else 1)
 PY
+
+# Slot 1's key never entered this process, so nothing after the read-back (it re-signs from node files) can run.
+if [ -n "${KMS_SLOT1_HOOK:-}" ]; then
+  echo "REHEARSAL PASSED (split, kms slot 1)"
+  exit 0
+fi
 
 G1=${G1:-$SP_DIR/deployments/config.anvil.json}
 # ---- the --deployment --export-pop path (return after exit) against the new pair ---------------------
