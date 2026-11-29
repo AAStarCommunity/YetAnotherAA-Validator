@@ -16,8 +16,8 @@ validator or verifier is live only after it is deployed and mounted.
 - **Keeper signing key.** `committee-keeper.mjs` and
   `apply-verifier-rotation.mjs` take **`KEEPER_PRIVATE_KEY` only** and refuse to
   run without it. A malformed key fails with "value withheld" (#443).
-  `reregister-guardians.mjs` reads **`REREGISTER_OWNER_PRIVATE_KEY` only**
-  (#444).
+  `reregister-guardians.mjs` reads **no key**; `REREGISTER_OWNER_PRIVATE_KEY` is
+  no longer used (#444).
 - **Audit addresses at startup.** With `AUDIT_ENABLED` or
   `AUDIT_GUARDIAN_WATCH_ENABLED`, the node throws if
   `AUDIT_DVT_VALIDATOR_ADDRESS` or `AUDIT_BLS_AGGREGATOR_ADDRESS` is unset, not
@@ -101,8 +101,8 @@ validator or verifier is live only after it is deployed and mounted.
   operators, from a **separate signer**. Identity at the pinned block fails
   closed (the signer is not an SP/Registry owner, pending owner, guardian,
   aggregator, role owner, role holder, or reputation source). Cumulative cap:
-  **Sepolia 0.1 ETH**, **OP 0.02 ETH**. `sp-pin.json` is generated from SP
-  `23e9633d`. An inflow is an alert, not a halt.
+  **Sepolia 0.1 ETH**, **OP Mainnet (10) 0.02 ETH**. `sp-pin.json` is generated
+  from SP `23e9633d`. An inflow is an alert, not a halt.
 - **Read-only pause detector** (#434). Same inventory idea, every send path
   removed. The RPC client allows six read methods. `check-pause-detector.mjs`
   fails if signing, broadcast, key, or subprocess calls appear. A disagreement,
@@ -128,6 +128,8 @@ validator or verifier is live only after it is deployed and mounted.
 - **Mac Mini keeper** (#384) with Telegram settings, remote status, and control.
   Startup warns when the keeper is enabled and its alerts cannot be delivered;
   the check is named **"configured"**, not "deliverable" (#377).
+- **Heartbeat alert issue** (#390). Alert comments are throttled, and a full
+  issue rolls over to a new one.
 - **External stale watch** (#391–#394). A supervisor on the Mini alerts by
   Telegram. A changed failure set re-alerts; a shrinking set keeps the hourly
   cap. Re-alert at once only for a **newly failing** item. Item names are not
@@ -189,9 +191,9 @@ validator or verifier is live only after it is deployed and mounted.
 - **Guardian-watcher publication was built and then retired in this range**
   (#396, #399–#413, #422, #425, #428, #430, #431); see _Removed_ below.
 - **Kept beside the removal:** `src/modules/audit` and the A7 fork / read-back
-  tools (#412, #414, #430). The #441 fork drill (`--drill-case`) executes its
-  cases and records the real `executeWithProof` wrapper for a watcher replay:
-  **43/43** on SP `f2b2cd9b` (#469).
+  tools (#412, #414, #430). The fork drill for issue #441 (`--drill-case`)
+  executes its cases and records the real `executeWithProof` wrapper for a
+  watcher replay: **43/43** on SP `f2b2cd9b` (#469).
 
 ### Security fixes
 
