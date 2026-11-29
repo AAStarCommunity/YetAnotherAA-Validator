@@ -619,12 +619,8 @@ async function kmsSignPop({ label, node, digest, pkPoint }) {
   const gotCompressed =
     typeof data?.public_key === "string" ? data.public_key.replace(/^0x/i, "").toLowerCase() : null;
   if (!gotCompressed || !/^[0-9a-f]{96}$/.test(gotCompressed) || gotCompressed !== wantCompressed) {
-    // A well-formed 48-byte key is a public value, so its ends may print; a MALFORMED one prints
-    // only its type and length (fieldShape) — never any characters of it.
-    const shown =
-      gotCompressed && /^[0-9a-f]{96}$/.test(gotCompressed)
-        ? keyEnds("0x" + gotCompressed)
-        : fieldShape(data?.public_key);
+    // Codex R2: a 96-hex value need not be a key, so no characters of the KMS value print at all.
+    const shown = fieldShape(data?.public_key);
     die(
       `${label}: KMS holds a different key\n` +
         `  kms : ${shown}\n` +

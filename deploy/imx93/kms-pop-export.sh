@@ -54,12 +54,14 @@ done
 
 # KEY=VALUE lines only. No expansion, no execution. Optional one pair of matching quotes is removed.
 # Anything other than the four public/signer keys is ignored. Values are never echoed.
+unset RUST_SIGNER_URL RUST_SIGNER_TOKEN KMS_BLS_PUBKEY KEEPER_ADDRESS # only this handoff counts
 load_handoff() {
   local line key val q
   while IFS= read -r line || [ -n "$line" ]; do
     case $line in
       ''|\#*) continue ;;
     esac
+    line=${line#export }
     key=${line%%=*}
     case $key in
       RUST_SIGNER_URL|RUST_SIGNER_TOKEN|KMS_BLS_PUBKEY|KEEPER_ADDRESS) ;;
@@ -115,8 +117,8 @@ const fp = x => x.toString(16).padStart(128, "0");
 const operator = ethers.getAddress(process.env.OPERATOR);
 const publicKeyEip2537 = "0x" + fp(a.x) + fp(a.y);
 if (process.env.IDENTITY === "1") {
-  if (typeof s.nodeId !== "string" || s.nodeId === "") {
-    console.error("✗ node_state has no nodeId");
+  if (typeof s.nodeId !== "string" || !/^0x[0-9a-fA-F]{64}$/.test(s.nodeId)) {
+    console.error("✗ node_state nodeId is not a 0x 32-byte hex value (not printed)");
     process.exit(1);
   }
   process.stdout.write(JSON.stringify({ nodeId: s.nodeId, operator, publicKeyEip2537 }) + "\n");

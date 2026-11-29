@@ -319,6 +319,12 @@ if [ "${SPLIT:-}" = 1 ]; then
     KMS_SLOT1_PUB=$B/kms-slot1-public.json
     "$KMS_SLOT1_HOOK" --identity > "$KMS_SLOT1_PUB"
     [ -s "$KMS_SLOT1_PUB" ] || { echo "FAIL: KMS hook --identity printed nothing"; exit 1; }
+    # Pin the intended board independently of the hook (Codex R2): KMS_SLOT1_OPERATOR, when set, must match.
+    if [ -n "${KMS_SLOT1_OPERATOR:-}" ]; then
+      python3 -c 'import json,sys; o=json.load(open(sys.argv[1]))["operator"]; sys.exit(0 if o.lower()==sys.argv[2].lower() else 1)' \
+        "$KMS_SLOT1_PUB" "$KMS_SLOT1_OPERATOR" || { echo "FAIL: KMS hook board is not KMS_SLOT1_OPERATOR"; exit 1; }
+      echo "kms slot 1: identity matches KMS_SLOT1_OPERATOR"
+    fi
     write_roster "$B/request.json" "$B/roster.json" "$B/roster-swapped.json" "$KMS_SLOT1_PUB"
   else
     write_roster "$B/request.json" "$B/roster.json" "$B/roster-swapped.json" ""
