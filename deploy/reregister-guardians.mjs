@@ -133,6 +133,7 @@ const VALUE_FLAGS = new Set([
   "--sp-commit",
   "--slot",
   "--merge",
+  "--roster",
 ]);
 const BOOL_FLAGS = new Set();
 // --broadcast IS DISABLED (Daybreak on 63a484d0, High; DSR 2026-11-18). Its only check that the RPC is
@@ -340,6 +341,8 @@ if (SLOT_RAW !== undefined) {
 // --merge p1.json,p2.json,... combines the boards' partial exports into the final A10 export. NO RPC
 // and NO chain access: everything is recomputed from the same --plan request and --sp-aggregator-source.
 const MERGE_RAW = flag("--merge");
+// The coordinator's guardian roster (dvt-guardian-roster/1), built from the boards' identity reports.
+const ROSTER_FILE = flag("--roster");
 let MERGE_FILES = null;
 if (MERGE_RAW !== undefined) {
   if (!MERGE_RAW || MERGE_RAW.startsWith("--")) {
@@ -351,11 +354,26 @@ if (MERGE_RAW !== undefined) {
   }
   if (!PLAN_FILE) die("--merge needs --plan <the same deploylive-pop-request/1>");
   if (SLOT_RAW !== undefined) die("--slot and --merge cannot be combined");
+  // --roster is REQUIRED by --merge: the coordinator's dvt-guardian-roster/1, built from the boards'
+  // identity reports (kms-pop-export.sh --identity). Every partial's slot must match the roster
+  // entry's operator and BLS key (checked in runMerge).
+  if (!ROSTER_FILE || ROSTER_FILE.startsWith("--")) {
+    die("--merge needs --roster <the coordinator's dvt-guardian-roster/1 file>");
+  }
+}
+if (ROSTER_FILE !== undefined && MERGE_RAW === undefined) {
+  die("--roster only goes with --merge");
 }
 const SOURCE_FILE = PLAN_FILE || DEPLOYMENT_FILE;
 let deployment;
+// sha256 of the --plan file's RAW bytes. Every --slot partial carries it as requestSha256, and
+// --merge requires it to equal sha256 of its own --plan file, so a partial exported from an older
+// request (other bytes) is refused even if its parsed content is unchanged.
+let PLAN_SHA256 = null;
 try {
-  deployment = JSON.parse(readFileSync(SOURCE_FILE, "utf8"));
+  const raw = readFileSync(SOURCE_FILE);
+  if (PLAN_FILE) PLAN_SHA256 = createHash("sha256").update(raw).digest("hex");
+  deployment = JSON.parse(raw.toString("utf8"));
 } catch (e) {
   die(`cannot read ${PLAN_FILE ? "--plan" : "--deployment"} ${SOURCE_FILE}: ${e.message}`);
 }
@@ -497,20 +515,34 @@ function encodeG1(point) {
   return ethers.hexlify(out);
 }
 
+/// EIP-2537 puts each 48-byte field element in the LOW half of a 64-byte limb; the high 16 bytes are
+/// padding and MUST be zero. A non-zero padding byte means the value is not EIP-2537, so it is
+/// refused here instead of being decoded (and possibly accepted by a lenient point check).
+function checkEip2537Padding(b, at) {
+  for (let i = at; i < at + 16; i++) {
+    if (b[i] !== 0) {
+      throw new Error(`non-zero padding byte at offset ${i} of a 64-byte limb`);
+    }
+  }
+}
+
 /// Inverse of encodeG1: an EIP-2537 G1 (128 bytes, the value in the low 48 of each 64-byte limb) back
-/// to a point. Throws on a wrong length or a non-point; callers turn that into a die().
+/// to a point. Throws on a wrong length, non-zero padding or a non-point; callers turn that into a die().
 function decodeG1Eip2537(hex) {
   const b = ethers.getBytes(hex);
   if (b.length !== 128) throw new Error(`expected 128 bytes, got ${b.length}`);
+  checkEip2537Padding(b, 0);
+  checkEip2537Padding(b, 64);
   const word = (at, len) => BigInt(ethers.hexlify(b.slice(at, at + len)));
   return bls.G1.Point.fromAffine({ x: word(16, 48), y: word(80, 48) });
 }
 
 /// Inverse of encodeG2: an EIP-2537 G2 (256 bytes; limbs at 16/80/144/208 are x.c0, x.c1, y.c0, y.c1)
-/// back to a point. Throws on a wrong length or a non-point.
+/// back to a point. Throws on a wrong length, non-zero padding or a non-point.
 function decodeG2Eip2537(hex) {
   const b = ethers.getBytes(hex);
   if (b.length !== 256) throw new Error(`expected 256 bytes, got ${b.length}`);
+  for (const at of [0, 64, 128, 192]) checkEip2537Padding(b, at);
   const word = at => BigInt(ethers.hexlify(b.slice(at, at + 48)));
   return bls.G2.Point.fromAffine({
     x: { c0: word(16), c1: word(80) },
@@ -553,6 +585,9 @@ async function kmsSignPop({ label, node, digest, pkPoint }) {
       headers,
       body: JSON.stringify({ user_op_hash: digest, node_id: node.nodeId }),
       signal: ac.signal,
+      // Never follow a redirect: the X-Signer-Token in `headers` must go to THIS loopback URL only,
+      // never to whatever a 3xx points at.
+      redirect: "error",
     });
     if (!resp.ok) die(`${label}: KMS signer answered HTTP ${resp.status}`);
     data = await resp.json();
@@ -563,6 +598,13 @@ async function kmsSignPop({ label, node, digest, pkPoint }) {
       );
     }
     if (resp === undefined) {
+      // redirect:"error" rejects a 3xx answer; the cause says "unexpected redirect" without echoing
+      // the Location header.
+      if (/redirect/i.test(String(e?.cause?.message ?? ""))) {
+        die(
+          `${label}: KMS signer answered a redirect — refusing to follow it (the token is sent only to ${u.protocol}//${u.host})`
+        );
+      }
       die(
         `${label}: KMS signer ${u.protocol}//${u.host} unreachable (${e?.code ?? "request failed"})`
       );
@@ -577,9 +619,15 @@ async function kmsSignPop({ label, node, digest, pkPoint }) {
   const gotCompressed =
     typeof data?.public_key === "string" ? data.public_key.replace(/^0x/i, "").toLowerCase() : null;
   if (!gotCompressed || !/^[0-9a-f]{96}$/.test(gotCompressed) || gotCompressed !== wantCompressed) {
+    // A well-formed 48-byte key is a public value, so its ends may print; a MALFORMED one prints
+    // only its type and length (fieldShape) — never any characters of it.
+    const shown =
+      gotCompressed && /^[0-9a-f]{96}$/.test(gotCompressed)
+        ? keyEnds("0x" + gotCompressed)
+        : fieldShape(data?.public_key);
     die(
       `${label}: KMS holds a different key\n` +
-        `  kms : ${gotCompressed ? keyEnds("0x" + gotCompressed) : "<none>"}\n` +
+        `  kms : ${shown}\n` +
         `  file: ${pubKeyShape(node.publicKeyEip2537)}`
     );
   }
@@ -961,6 +1009,14 @@ function parsePlan(rpcChainId) {
       die(
         `${PLAN_FILE}: addresses.Registry belongs to a ${FRESH_SCHEMA} request; this plan has no schema`
       );
+    // A --slot partial is only useful to --merge, and --merge refuses anything but a
+    // deploylive-pop-request/1, so a manifest plan is refused here rather than exporting a
+    // partial that can never be merged.
+    if (SLOT_N !== null) {
+      die(
+        `${PLAN_FILE}: --slot needs a ${FRESH_SCHEMA} request; this plan has no schema (a manifest plan)`
+      );
+    }
     oldAggregator = addressAt(deployment, "pin.oldAggregator");
   }
   return { fresh, oldAggregator, freshRegistry, guardianCount, pin, deployer, pinNonce };
@@ -1039,6 +1095,83 @@ async function runMerge() {
     die(`${PLAN_FILE}: addresses.DVTValidator equals addresses.BLSAggregator`);
   const { DOMAIN, POP_TAG, sourceSha256, sourceVersion } = readSpSource();
   const chainId = deployment.chainId;
+  // An explicitly given --chain-id must agree with the request's own chainId.
+  if (argv.includes("--chain-id") && EXPECT_CHAIN_ID !== chainId) {
+    die(`--merge: --chain-id ${EXPECT_CHAIN_ID} is not the request's chainId ${chainId}`);
+  }
+  // The guardian roster (dvt-guardian-roster/1): the boards report their identity to the coordinator
+  // (kms-pop-export.sh --identity), the coordinator writes this file, and --merge checks every
+  // partial's slot against the roster entry's operator and BLS key.
+  let roster;
+  try {
+    roster = JSON.parse(readFileSync(ROSTER_FILE, "utf8"));
+  } catch {
+    die(`cannot read --roster ${ROSTER_FILE}: no such file or not valid JSON`);
+  }
+  if (roster?.schema !== "dvt-guardian-roster/1") {
+    die(`${ROSTER_FILE}: schema ${JSON.stringify(roster?.schema)} is not "dvt-guardian-roster/1"`);
+  }
+  if (Object.keys(roster).sort().join() !== "chainId,guardians,schema") {
+    die(
+      `${ROSTER_FILE}: must have exactly the keys schema, chainId, guardians; it has ${
+        Object.keys(roster).sort().join(", ") || "none"
+      }`
+    );
+  }
+  if (!Number.isInteger(roster.chainId) || roster.chainId !== chainId) {
+    die(`${ROSTER_FILE}: chainId ${fieldShape(roster.chainId)} is not the request's ${chainId}`);
+  }
+  if (!Array.isArray(roster.guardians) || roster.guardians.length !== guardianCount) {
+    die(
+      `${ROSTER_FILE}: guardians must be an array of ${guardianCount} entries (the request's guardianCount)`
+    );
+  }
+  const rosterBySlot = new Map();
+  const seenRosterOperator = new Set();
+  const seenRosterKey = new Set();
+  for (const g of roster.guardians) {
+    if (
+      Object.keys(g ?? {})
+        .sort()
+        .join() !== "operator,publicKeyEip2537,slot"
+    ) {
+      die(
+        `${ROSTER_FILE}: each guardian must have exactly the keys slot, operator, publicKeyEip2537; got ${
+          g && typeof g === "object" ? Object.keys(g).sort().join(", ") || "none" : fieldShape(g)
+        }`
+      );
+    }
+    if (!Number.isInteger(g.slot) || g.slot < 1 || g.slot > guardianCount) {
+      die(
+        `${ROSTER_FILE}: a guardian's slot ${fieldShape(g.slot)} is out of range 1..${guardianCount}`
+      );
+    }
+    if (!ethers.isAddress(g.operator)) {
+      die(`${ROSTER_FILE}: a guardian's operator ${fieldShape(g.operator)} is not an address`);
+    }
+    if (
+      typeof g.publicKeyEip2537 !== "string" ||
+      !/^0x[0-9a-fA-F]{256}$/.test(g.publicKeyEip2537)
+    ) {
+      die(`${ROSTER_FILE}: a guardian's publicKeyEip2537 is not a 128-byte 0x-hex string`);
+    }
+    if (rosterBySlot.has(g.slot)) die(`${ROSTER_FILE}: slot ${g.slot} is named twice`);
+    const op = g.operator.toLowerCase();
+    const key = g.publicKeyEip2537.toLowerCase();
+    if (seenRosterOperator.has(op))
+      die(`${ROSTER_FILE}: two guardians share the operator ${g.operator}`);
+    if (seenRosterKey.has(key)) die(`${ROSTER_FILE}: two guardians share one BLS key`);
+    seenRosterOperator.add(op);
+    seenRosterKey.add(key);
+    rosterBySlot.set(g.slot, g);
+  }
+  const rosterSlots = [...rosterBySlot.keys()].sort((a, b) => a - b);
+  const wantRosterSlots = Array.from({ length: guardianCount }, (_, i) => i + 1);
+  if (rosterSlots.join() !== wantRosterSlots.join()) {
+    die(
+      `${ROSTER_FILE}: guardian slots must be exactly 1..${guardianCount} each once, got ${rosterSlots.join(",")}`
+    );
+  }
   const coder = ethers.AbiCoder.defaultAbiCoder();
   const domainSep = ethers.keccak256(
     coder.encode(
@@ -1068,6 +1201,17 @@ async function runMerge() {
     }
     if (p?.schema !== "dvt-pop-partial/1") {
       die(`${file}: schema ${JSON.stringify(p?.schema)} is not "dvt-pop-partial/1"`);
+    }
+    // The partial must come from THIS request: requestSha256 is sha256 of the --plan file's raw
+    // bytes, so a partial from an older request (other bytes) is refused here.
+    if (
+      typeof p.requestSha256 !== "string" ||
+      !/^[0-9a-f]{64}$/.test(p.requestSha256) ||
+      p.requestSha256 !== PLAN_SHA256
+    ) {
+      die(
+        `${file}: requestSha256 is not sha256 of this --plan file's bytes — the partial is from another request`
+      );
     }
     if (!Number.isInteger(p.guardianCount) || p.guardianCount !== guardianCount) {
       die(
@@ -1140,6 +1284,18 @@ async function runMerge() {
     }
     const pkWords = [...cdPk];
     const popWords = [...cdPop];
+    // The guardian roster: this slot's validator (from the calldata) and BLS key must be the roster
+    // entry for that slot — a partial from a guardian that is not in the roster is refused.
+    // Addresses compare case-insensitively; keys compare as case-insensitive hex.
+    const rg = rosterBySlot.get(p.slot);
+    if (cdValidator.toLowerCase() !== rg.operator.toLowerCase()) {
+      die(
+        `${file}: slot ${p.slot}'s validator is not the roster's operator for that slot (a guardian that is not in the roster)`
+      );
+    }
+    if (ethers.concat(pkWords).toLowerCase() !== rg.publicKeyEip2537.toLowerCase()) {
+      die(`${file}: slot ${p.slot}'s BLS key is not the roster's publicKeyEip2537 for that slot`);
+    }
     // Recompute the digest from the entry's own domain separator + the source's TAG_POP + validator + pk.
     const recomputed = ethers.keccak256(
       coder.encode(
@@ -1177,10 +1333,21 @@ async function runMerge() {
     console.log(`✓ ${file}  validator ${e.validator}  slot ${e.slot}  popDigest ${p.popDigest}`);
   }
 
-  // The final export in exactly the all-in-one format: pop[] and popDigests[] in slot order.
+  // The final export in exactly the all-in-one format: pop[] and popDigests[] in slot order. Each pop
+  // entry is REBUILT in the all-in-one builder's exact key order (validator, slot, calldata,
+  // aggregator, pinBlockHash, domainSeparator), not emitted as the partial's parsed object, so a
+  // partial whose entry keys were reordered still merges to bytes identical to the all-in-one export.
   const ordered = [...partials].sort((a, b) => a.p.slot - b.p.slot);
+  const pop = ordered.map(({ p }) => ({
+    validator: p.entry.validator.toLowerCase(),
+    slot: p.entry.slot,
+    calldata: p.entry.calldata,
+    aggregator: p.entry.aggregator,
+    pinBlockHash: p.entry.pinBlockHash,
+    domainSeparator: p.entry.domainSeparator,
+  }));
   const out = {
-    pop: ordered.map(x => x.p.entry),
+    pop,
     aggregatorSourceVersion: sourceVersion,
     popContext: { ...expectedBase, popDigests: ordered.map(x => x.p.popDigest) },
   };
@@ -1402,6 +1569,8 @@ async function exportFromPlan({ provider, chainId }) {
       schema: "dvt-pop-partial/1",
       slot: SLOT_N,
       guardianCount,
+      // sha256 of the --plan file's raw bytes: --merge refuses a partial from any other request.
+      requestSha256: PLAN_SHA256,
       entry: entries[0],
       popDigest: digests[0],
       aggregatorSourceVersion: sourceVersion,

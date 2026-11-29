@@ -8,6 +8,7 @@
 // The CONTROL runs the same command without --broadcast and must show both recorders working: the
 // env and deployment files are read and the RPC server receives requests.
 import { spawn } from "child_process";
+import { createHash } from "crypto";
 import { createServer } from "http";
 import { mkdtempSync, writeFileSync, readFileSync, rmSync } from "fs";
 import { tmpdir } from "os";
@@ -919,6 +920,18 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
   writeFileSync(req3, JSON.stringify(request(3)));
   const req1 = join(dir, "kms-req1.json");
   writeFileSync(req1, JSON.stringify(request(1)));
+  // The coordinator's guardian roster, built from the boards' identity reports: slot i+1 -> the
+  // i-th node file's operator and publicKeyEip2537.
+  const rosterOf = (nodes, chainId = 1, mut = g => g) => ({
+    schema: "dvt-guardian-roster/1",
+    chainId,
+    guardians: nodes.map((f, i) => {
+      const n = JSON.parse(readFileSync(f, "utf8"));
+      return mut({ slot: i + 1, operator: n.operator, publicKeyEip2537: n.publicKeyEip2537 });
+    }),
+  });
+  const roster3 = join(dir, "roster3.json");
+  writeFileSync(roster3, JSON.stringify(rosterOf(localNodes)));
   const planArgs = (req, out, nodesArg, extra = []) => [
     "--plan",
     req,
@@ -936,33 +949,53 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
     out,
     ...extra,
   ];
-  const mergeArgs = (files, out) => [
-    "--merge",
-    files.join(","),
-    "--plan",
-    req3,
-    "--sp-aggregator-source",
-    src,
-    "--sp-commit",
-    COMMIT,
-    "--env",
-    chainEnv,
-    "--chain-id",
-    "1",
-    "--export-pop",
-    out,
-  ];
+  // --merge now REQUIRES --roster (the dvt-guardian-roster/1); pass null to omit it.
+  const mergeArgs = (files, out, rosterFile = roster3, extra = []) => {
+    const a = [
+      "--merge",
+      files.join(","),
+      "--plan",
+      req3,
+      "--sp-aggregator-source",
+      src,
+      "--sp-commit",
+      COMMIT,
+      "--env",
+      chainEnv,
+      "--chain-id",
+      "1",
+      "--export-pop",
+      out,
+    ];
+    if (rosterFile) a.push("--roster", rosterFile);
+    return [...a, ...extra];
+  };
 
-  // The mock KMS TEE signer. Modes: good | otherkey | badsig | http500.
+  // The mock KMS TEE signer. Modes: good | otherkey | badsig | http500 | redirect | malformedpk.
   const KMS_TOKEN = "check-kms-token-7f3a9c";
+  // A malformed public_key: not 48 bytes of hex. Only its type and length may print, never a char of it.
+  const BAD_PK = "0xZq9!mXw" + "v".repeat(50);
   let kmsMode = "good";
   const kmsSeen = [];
+  // Where a 302 would point: the signer token must never be sent there.
+  const redirectSeen = [];
+  const redirectTarget = createServer((req, res) => {
+    redirectSeen.push({ url: req.url, token: req.headers["x-signer-token"] });
+    res.end("{}");
+  });
+  await new Promise(r => redirectTarget.listen(0, "127.0.0.1", r));
   const kms = createServer((req, res) => {
     let body = "";
     req.on("data", c => (body += c));
     req.on("end", async () => {
       kmsSeen.push({ url: req.url, token: req.headers["x-signer-token"], body });
       try {
+        if (kmsMode === "redirect") {
+          res.statusCode = 302;
+          res.setHeader("Location", `http://127.0.0.1:${redirectTarget.address().port}/sign`);
+          res.end();
+          return;
+        }
         if (kmsMode === "http500") {
           res.statusCode = 500;
           res.end(JSON.stringify({ error: "kms exploded", token: KMS_TOKEN, echo: body }));
@@ -994,7 +1027,7 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
           JSON.stringify({
             signature: encG2(sig),
             signature_compact: sig.toHex(true),
-            public_key: pk.toHex(true),
+            public_key: kmsMode === "malformedpk" ? BAD_PK : pk.toHex(true),
           })
         );
       } catch (e) {
@@ -1101,6 +1134,31 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
       !(r5.stdout + r5.stderr).includes("kms exploded"),
     r5.stderr.trim().split("\n").slice(-1)[0]
   );
+  kmsMode = "redirect";
+  redirectSeen.length = 0;
+  const rRedir = await run(planArgs(req1, join(dir, "kms-redir.json"), kmsNode), kmsEnv);
+  cell(
+    'kms: a 302 answer is refused (fetch redirect:"error") and the token is never sent to the redirect target',
+    rRedir.status === 1 &&
+      /answered a redirect/.test(rRedir.stderr) &&
+      redirectSeen.length === 0 &&
+      !(rRedir.stdout + rRedir.stderr).includes(KMS_TOKEN),
+    `status ${rRedir.status}, redirect-target requests ${redirectSeen.length}, stderr ${rRedir.stderr.trim().split("\n").slice(-1)[0]}`
+  );
+  kmsMode = "malformedpk";
+  const rBadPk = await run(planArgs(req1, join(dir, "kms-badpk.json"), kmsNode), kmsEnv);
+  const badPkOut = (rBadPk.stdout + rBadPk.stderr).toLowerCase();
+  const badPkBody = BAD_PK.slice(2).toLowerCase();
+  const badPkPieces = [];
+  for (let i = 0; i + 6 <= badPkBody.length; i++) badPkPieces.push(badPkBody.slice(i, i + 6));
+  cell(
+    "kms: a malformed response public_key prints only its type and length — never any characters of it",
+    rBadPk.status === 1 &&
+      /KMS holds a different key/.test(rBadPk.stderr) &&
+      /value withheld/.test(rBadPk.stderr) &&
+      badPkPieces.every(p => !badPkOut.includes(p)),
+    `status ${rBadPk.status}, stderr ${rBadPk.stderr.trim().split("\n").slice(-1)[0]}`
+  );
   kmsMode = "good";
   // A node file with both privateKey and signer, or with neither, is refused.
   const bothNode = join(dir, "both_node.json");
@@ -1198,7 +1256,7 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
     )
   );
   cell(
-    "split+merge: three --slot runs + --merge == the all-in-one export, byte for byte, with no RPC",
+    "split+merge: three --slot runs + --merge with the guardian roster == the all-in-one export, byte for byte, with no RPC",
     rm.status === 0 &&
       chain2Requests === chain2Before &&
       readFileSync(merged).equals(readFileSync(fullOut)),
@@ -1214,6 +1272,41 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
     writeFileSync(f, JSON.stringify(j));
     return f;
   };
+  const dvtIface = new ethers.Interface([
+    "function registerBLSPublicKey(address validator, (bytes32,bytes32,bytes32,bytes32) key, uint8 slot, (bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32) pop)",
+  ]);
+  // Non-zero byte in the high 16 padding bytes of the signature's first 64-byte limb.
+  const padTampered = tamper(partials[1].file, j => {
+    const d = dvtIface.decodeFunctionData("registerBLSPublicKey", j.entry.calldata);
+    const pop = [...d[3]];
+    pop[0] = "0x01" + pop[0].slice(4);
+    j.entry.calldata = dvtIface.encodeFunctionData("registerBLSPublicKey", [
+      d[0],
+      [...d[1]],
+      d[2],
+      pop,
+    ]);
+  });
+  // Same request content, OTHER BYTES (pretty-printed): a valid partial whose requestSha256 is
+  // sha256 of the variant file, not of req3.
+  const req3v = join(dir, "kms-req3-variant.json");
+  writeFileSync(req3v, JSON.stringify(JSON.parse(readFileSync(req3, "utf8")), null, 2));
+  const partV = join(dir, "part-variant.json");
+  const rV = await run(planArgs(req3v, partV, localNodes[1], ["--slot", "2"]));
+  let pV = null;
+  try {
+    pV = JSON.parse(readFileSync(partV, "utf8"));
+  } catch {
+    pV = null;
+  }
+  cell(
+    "partials carry requestSha256 = sha256 of their own --plan file bytes",
+    rV.status === 0 &&
+      pV?.requestSha256 === createHash("sha256").update(readFileSync(req3v)).digest("hex") &&
+      partials[1].p?.requestSha256 ===
+        createHash("sha256").update(readFileSync(req3)).digest("hex"),
+    `variant export status ${rV.status}, partial requestSha256 ${pV?.requestSha256}, expected ${createHash("sha256").update(readFileSync(req3v)).digest("hex")}`
+  );
   const mergeCases = [
     [
       "duplicate slot",
@@ -1252,6 +1345,16 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
       ],
       /recomputed from the entry/,
     ],
+    [
+      "non-zero EIP-2537 padding in the signature",
+      [partials[0].file, padTampered, partials[2].file],
+      /do not decode/,
+    ],
+    [
+      "a partial from another request's bytes (requestSha256)",
+      [partials[0].file, partV, partials[2].file],
+      /requestSha256/,
+    ],
   ];
   const badMerges = [];
   for (const [name, files, want] of mergeCases) {
@@ -1260,13 +1363,129 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
       badMerges.push(`${name}: ${r.stderr.trim().split("\n").slice(-1)[0]}`);
   }
   cell(
-    "merge: duplicate slot, missing slot, context mismatch, tampered signature and tampered digest are all refused",
+    "merge: duplicate slot, missing slot, context mismatch, tampered signature, tampered digest, non-zero EIP-2537 padding and a foreign request's partial are all refused",
     badMerges.length === 0,
     badMerges.join(" | ")
   );
 
+  // ---- roster (--merge requires it and checks every partial against it) ---------------------------
+  const rosterSwap = join(dir, "roster-swap.json");
+  const swapped = rosterOf(localNodes);
+  const [ga, gb] = swapped.guardians;
+  // slot 1 now names guardian 2 and vice versa (the slots stay 1..3, the identities are swapped)
+  swapped.guardians[0] = { ...gb, slot: 1 };
+  swapped.guardians[1] = { ...ga, slot: 2 };
+  writeFileSync(rosterSwap, JSON.stringify(swapped));
+  const rosterForeignFile = join(dir, "roster-foreign.json");
+  writeFileSync(
+    rosterForeignFile,
+    JSON.stringify(
+      rosterOf(localNodes, 1, g =>
+        g.slot === 2 ? { ...g, operator: ethers.Wallet.createRandom().address } : g
+      )
+    )
+  );
+  const rosterChainFile = join(dir, "roster-chain.json");
+  writeFileSync(rosterChainFile, JSON.stringify(rosterOf(localNodes, 999)));
+  const rosterBad = [];
+  for (const [name, rosterFile, want] of [
+    ["swapped slots", rosterSwap, /is not the roster's/],
+    ["a partial from a guardian not in the roster", rosterForeignFile, /not in the roster/],
+    ["roster chainId mismatch", rosterChainFile, /is not the request's 1/],
+  ]) {
+    const r = await run(
+      mergeArgs(
+        partials.map(x => x.file),
+        join(dir, "m-roster.json"),
+        rosterFile
+      )
+    );
+    if (!(r.status === 1 && want.test(r.stderr)))
+      rosterBad.push(`${name}: ${r.stderr.trim().split("\n").slice(-1)[0]}`);
+  }
+  cell(
+    "merge: a roster with swapped slots, a guardian not in the roster, or another chainId is refused",
+    rosterBad.length === 0,
+    rosterBad.join(" | ")
+  );
+  const rNoRoster = await run(
+    mergeArgs(
+      partials.map(x => x.file),
+      join(dir, "m-noroster.json"),
+      null
+    )
+  );
+  cell(
+    "--merge without --roster is refused",
+    rNoRoster.status === 1 && /--merge needs --roster/.test(rNoRoster.stderr),
+    `status ${rNoRoster.status}, ${rNoRoster.stderr.trim().split("\n").slice(-1)[0]}`
+  );
+  const rChainId = await run([
+    "--merge",
+    partials.map(x => x.file).join(","),
+    "--plan",
+    req3,
+    "--sp-aggregator-source",
+    src,
+    "--sp-commit",
+    COMMIT,
+    "--env",
+    chainEnv,
+    "--chain-id",
+    "999",
+    "--roster",
+    roster3,
+    "--export-pop",
+    join(dir, "m-chain.json"),
+  ]);
+  cell(
+    "merge: an explicit --chain-id that differs from the request's chainId is refused",
+    rChainId.status === 1 && /--chain-id 999 is not the request's chainId 1/.test(rChainId.stderr),
+    `status ${rChainId.status}, ${rChainId.stderr.trim().split("\n").slice(-1)[0]}`
+  );
+
+  // ---- canonical entry key order in the merged output ---------------------------------------------
+  const reordered = tamper(partials[1].file, j => {
+    const e = j.entry;
+    j.entry = {
+      domainSeparator: e.domainSeparator,
+      pinBlockHash: e.pinBlockHash,
+      aggregator: e.aggregator,
+      calldata: e.calldata,
+      slot: e.slot,
+      validator: e.validator,
+    };
+  });
+  const mergedRe = join(dir, "merged-reordered.json");
+  const rr = await run(mergeArgs([partials[0].file, reordered, partials[2].file], mergedRe));
+  cell(
+    "merge: a partial whose entry keys are reordered still merges to bytes identical to the all-in-one",
+    rr.status === 0 && readFileSync(mergedRe).equals(readFileSync(fullOut)),
+    `status ${rr.status}, ${rr.stderr.trim().split("\n").slice(-1)[0]}`
+  );
+
+  // ---- --slot refuses a plan that is not deploylive-pop-request/1 ----------------------------------
+  const manifestReq = join(dir, "manifest-req.json");
+  const mreq = JSON.parse(readFileSync(req3, "utf8"));
+  delete mreq.schema;
+  delete mreq.chainId;
+  delete mreq.guardianCount;
+  delete mreq.addresses.Registry;
+  mreq.pin.oldAggregator = addr("b1");
+  writeFileSync(manifestReq, JSON.stringify(mreq));
+  const rSlotManifest = await run(
+    planArgs(manifestReq, join(dir, "slot-manifest.json"), localNodes[0], ["--slot", "1"])
+  );
+  cell(
+    "--slot: a plan that is not deploylive-pop-request/1 (a manifest plan) is refused",
+    rSlotManifest.status === 1 &&
+      /--slot needs a deploylive-pop-request\/1/.test(rSlotManifest.stderr),
+    `status ${rSlotManifest.status}, ${rSlotManifest.stderr.trim().split("\n").slice(-1)[0]}`
+  );
+
   chain2.close();
   kms.close();
+  redirectTarget.close();
 }
 
 server.close();

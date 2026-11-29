@@ -18,11 +18,16 @@
 #   ANVIL_HOST host in the RPC URL (default 127.0.0.1). Only 127.0.0.1 or localhost. anvil is not
 #              passed --host, so it keeps its loopback bind; this never listens on another address.
 #   SPLIT=1    fresh mode only. Instead of one all-in-one export: three `--slot N` exports, then
-#              `--merge`, then the all-in-one export again. The merged file must match it (cmp).
+#              `--merge` with a required `--roster` (dvt-guardian-roster/1 built from the guardians'
+#              public identities), then the all-in-one export again. The merged file must match it
+#              (cmp). A roster whose slots 2 and 3 are swapped must be refused.
 #   KMS_SLOT1_HOOK  fresh mode only; implies SPLIT=1. Executable called as
-#              hook <pop-request.json> <BLSAggregator.sol> <sp-commit> <rpc-url> <out-partial.json>.
-#              That file is the slot-1 partial. No slot-1 node file is written, so there is no
-#              all-in-one cmp and no post-A10 --deployment run. A10 sends and the read-back still run.
+#              hook <pop-request.json> <BLSAggregator.sol> <sp-commit> <rpc-url> <out-partial.json>
+#              for the slot-1 partial, and separately as `hook --identity` (one JSON line
+#              {"nodeId","operator","publicKeyEip2537"}). That line, not the partial, is slot 1 of
+#              the roster and the read-back's expected identity. No slot-1 node file is written, so
+#              there is no all-in-one cmp and no post-A10 --deployment run. A10 sends and the
+#              read-back still run.
 # A run rewrites SP_DIR/deployments/config.anvil.json (forge script). With a git checkout, restore it
 # before the next run, or the clean-checkout check stops it (clestons #444).
 # The three guardian BLS keys are generated fresh inside the run's temporary directory, so no real
@@ -38,9 +43,9 @@
 #                DeployAnvil, revert), export from a deploylive-pop-request/1, refuse a wrong schema and a
 #                wrong guardianCount, deploy again, require deployed == predicted == popContext, then the
 #                same A10 assertions, sends, read-back and --deployment steps as `good`. Exit 0.
-#                SPLIT=1 replaces that one export with per-slot exports plus --merge (then cmp).
-#                KMS_SLOT1_HOOK does the same with an external slot 1, and skips the post-A10
-#                --deployment steps. See the header.
+#                SPLIT=1 replaces that one export with per-slot exports plus --merge --roster
+#                (then cmp). KMS_SLOT1_HOOK does the same with an external slot 1, and skips the
+#                post-A10 --deployment steps. See the header.
 #   nonce-moved  the deployer sends one unplanned transaction after the export. The re-export must stop
 #                on the nonce check and the address assertion must stop the send: exit 3.
 set -euo pipefail
@@ -227,11 +232,66 @@ fresh_slot_export() { # $1 request  $2 one node file  $3 slot  $4 partial output
       --nodes "$2" --slot "$3" --export-pop "$4" )
 }
 # No --env and no --chain-id: --merge checks the partials locally and must not dial an RPC.
-# Drop DVT_ENV_FILE too, so the tool cannot fall back to an env file that names a real RPC.
-fresh_merge() { # $1 request  $2 comma-separated partials  $3 output
+# --roster is required: the guardians' reported identities (dvt-guardian-roster/1). Drop
+# DVT_ENV_FILE too, so the tool cannot fall back to an env file that names a real RPC.
+fresh_merge() { # $1 request  $2 comma-separated partials  $3 roster  $4 output
   ( cd "$WT" && env -u SEPOLIA_RPC_URL -u DVT_ENV_FILE node deploy/reregister-guardians.mjs \
       --plan "$1" --sp-aggregator-source "$SRC" --sp-commit "$SP_COMMIT" \
-      --merge "$2" --export-pop "$3" )
+      --merge "$2" --roster "$3" --export-pop "$4" )
+}
+# Public identities only (operator, publicKeyEip2537). Slot 1 is $4 when that file is non-empty
+# (the KMS hook's --identity line); otherwise node_test_1. Slots 2 and 3 are the generated node
+# files. $3 is the same roster with slots 2 and 3 swapped, which --merge must refuse.
+write_roster() { # $1 request  $2 roster out  $3 swapped out  $4 slot-1 identity json or empty
+  python3 - "$1" "$2" "$3" "$NODES_DIR" "$4" <<'PY'
+import json, sys
+req_path, roster_path, swapped_path, nodes, slot1 = sys.argv[1:]
+req = json.load(open(req_path))
+chain_id = req["chainId"]
+if isinstance(chain_id, bool) or not isinstance(chain_id, int):
+    raise SystemExit("FAIL: request chainId is not an integer")
+
+def load_json(path):
+    raw = open(path).read().strip()
+    try:
+        n = json.loads(raw)
+    except json.JSONDecodeError:
+        raise SystemExit("FAIL: %s is not one JSON value" % path)
+    if not isinstance(n, dict):
+        raise SystemExit("FAIL: %s is not a JSON object" % path)
+    return n
+
+def fields(path, want_node_id):
+    n = load_json(path)
+    if want_node_id and (not isinstance(n.get("nodeId"), str) or n["nodeId"] == ""):
+        raise SystemExit("FAIL: %s identity has no nodeId" % path)
+    op, pk = n.get("operator"), n.get("publicKeyEip2537")
+    if not isinstance(op, str) or not isinstance(pk, str) or not op or not pk:
+        raise SystemExit("FAIL: %s has no operator or publicKeyEip2537" % path)
+    return op, pk
+
+if slot1:
+    op, pk = fields(slot1, True)
+else:
+    op, pk = fields("%s/node_test_1.json" % nodes, False)
+guardians = [{"slot": 1, "operator": op, "publicKeyEip2537": pk}]
+for i in (2, 3):
+    op, pk = fields("%s/node_test_%d.json" % (nodes, i), False)
+    guardians.append({"slot": i, "operator": op, "publicKeyEip2537": pk})
+doc = {"schema": "dvt-guardian-roster/1", "chainId": chain_id, "guardians": guardians}
+with open(roster_path, "w") as f:
+    json.dump(doc, f, indent=2)
+    f.write("\n")
+swapped = json.loads(json.dumps(doc))
+a, b = swapped["guardians"][1], swapped["guardians"][2]
+if a["slot"] != 2 or b["slot"] != 3:
+    raise SystemExit("FAIL: roster slots are not 1,2,3")
+a["operator"], b["operator"] = b["operator"], a["operator"]
+a["publicKeyEip2537"], b["publicKeyEip2537"] = b["publicKeyEip2537"], a["publicKeyEip2537"]
+with open(swapped_path, "w") as f:
+    json.dump(swapped, f, indent=2)
+    f.write("\n")
+PY
 }
 fresh_must_stop() { # $1 what  $2 pattern  $3 request
   local out
@@ -254,38 +314,23 @@ if [ "${SPLIT:-}" = 1 ]; then
     fi
     if [ -n "$parts" ]; then parts="$parts,$part"; else parts=$part; fi
   done
-  fresh_merge "$B/request.json" "$parts" "$B/plan-pop.json"
   if [ -n "${KMS_SLOT1_HOOK:-}" ]; then
-    # Public identity only, for the on-chain popDigest check and the read-back. Not a node file.
+    # Slot 1's reported identity. A separate --identity call: not decoded from the partial.
     KMS_SLOT1_PUB=$B/kms-slot1-public.json
-    ( cd "$WT" && node --input-type=module - "$B/partial-1.json" "$KMS_SLOT1_PUB" <<'JS'
-import { readFileSync, writeFileSync } from "fs";
-import { ethers } from "ethers";
-const partial = JSON.parse(readFileSync(process.argv[2], "utf8"));
-if (partial.schema !== "dvt-pop-partial/1" || partial.slot !== 1) {
-  console.log("FAIL: KMS hook partial is not schema dvt-pop-partial/1 slot 1");
-  process.exit(1);
-}
-const iface = new ethers.Interface([
-  "function registerBLSPublicKey(address validator, (bytes32,bytes32,bytes32,bytes32) key, uint8 slot, (bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32,bytes32) pop)",
-]);
-const decoded = iface.decodeFunctionData("registerBLSPublicKey", partial.entry.calldata);
-const words = [decoded[1][0], decoded[1][1], decoded[1][2], decoded[1][3]];
-const pk = "0x" + words.map(w => ethers.hexlify(w).slice(2)).join("");
-if (Number(decoded[2]) !== 1) {
-  console.log("FAIL: KMS hook calldata is not slot 1");
-  process.exit(1);
-}
-if (!/^0x[0-9a-fA-F]{256}$/.test(pk)) {
-  console.log("FAIL: KMS hook calldata key is not 128 bytes");
-  process.exit(1);
-}
-writeFileSync(process.argv[3], JSON.stringify({
-  operator: ethers.getAddress(decoded[0]), publicKeyEip2537: pk,
-}) + "\n", { mode: 0o600 });
-JS
-    )
-    echo "kms slot 1: partial from hook; all-in-one comparison skipped"
+    "$KMS_SLOT1_HOOK" --identity > "$KMS_SLOT1_PUB"
+    [ -s "$KMS_SLOT1_PUB" ] || { echo "FAIL: KMS hook --identity printed nothing"; exit 1; }
+    write_roster "$B/request.json" "$B/roster.json" "$B/roster-swapped.json" "$KMS_SLOT1_PUB"
+  else
+    write_roster "$B/request.json" "$B/roster.json" "$B/roster-swapped.json" ""
+  fi
+  fresh_merge "$B/request.json" "$parts" "$B/roster.json" "$B/plan-pop.json"
+  if fresh_merge "$B/request.json" "$parts" "$B/roster-swapped.json" "$B/merge-swapped.json"; then
+    echo "FAIL: merge accepted a roster with slots 2 and 3 swapped"
+    exit 1
+  fi
+  echo "split: roster with slots 2 and 3 swapped refused"
+  if [ -n "${KMS_SLOT1_HOOK:-}" ]; then
+    echo "kms slot 1: partial from hook; identity from --identity; all-in-one comparison skipped"
   else
     fresh_export "$B/request.json" "$B/plan-pop-all.json"
     if ! cmp -s "$B/plan-pop.json" "$B/plan-pop-all.json"; then
@@ -449,7 +494,7 @@ ds = call("domainSeparator()(bytes32)")
 need(all(e["domainSeparator"].lower() == ds.lower() for e in p["pop"]), "domainSeparator differs")
 print("domainSeparator on-chain == export")
 def load_guardian(slot):
-    # KMS slot 1 has no node file. slot1_pub is only its operator and publicKeyEip2537.
+    # KMS slot 1 has no node file. slot1_pub is the hook's --identity line, not the partial.
     path = slot1_pub if slot1_pub and slot == 1 else "%s/node_test_%d.json" % (nodes, slot)
     return json.load(open(path))
 for i, e in enumerate(p["pop"]):
