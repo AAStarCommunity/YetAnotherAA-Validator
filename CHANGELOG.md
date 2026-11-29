@@ -6,6 +6,256 @@ documented here. Format loosely follows
 
 ## [Unreleased]
 
+## [1.16.0] — 2026-11-29 — rc.8 guardian PoP export, pause detector, OP Sepolia price keeper
+
+Work merged after v1.15.0 (2026-08-29). Contracts stay non-upgradeable: a new
+validator or verifier is live only after it is deployed and mounted.
+
+### Breaking / operator-visible changes
+
+- **Keeper signing key.** `committee-keeper.mjs` and
+  `apply-verifier-rotation.mjs` take **`KEEPER_PRIVATE_KEY` only** and refuse to
+  run without it. A malformed key fails with "value withheld" (#443).
+  `reregister-guardians.mjs` reads **`REREGISTER_OWNER_PRIVATE_KEY` only**
+  (#444).
+- **Audit addresses at startup.** With `AUDIT_ENABLED` or
+  `AUDIT_GUARDIAN_WATCH_ENABLED`, the node throws if
+  `AUDIT_DVT_VALIDATOR_ADDRESS` or `AUDIT_BLS_AGGREGATOR_ADDRESS` is unset, not
+  a 20-byte hex address, equal to the other, or a superseded contract (old
+  DVTValidator `0x568b1486`, aggregators 4.3.0 `0x174b60bB` and 4.11.0
+  `0xEaeC2F51`), including padded, zero, and bad EIP-55 values (#442, #445,
+  #446). Both flags off: the addresses are not read, and startup logs **"audit
+  addresses NOT checked"**. The live signing nodes run with both off.
+- **No retired-validator default.** The committee keeper and proofgen resolve
+  `COMMITTEE_VALIDATOR`, else the router, else they fail. They no longer fall
+  back to `0x1A8Db639…` (#283).
+- **Verifier arming.** `DeployOverIssueVerifier` hands off **propose → the full
+  `VERIFIER_ROTATION_DELAY` (4 days) → permissionless
+  `applyFraudProofVerifier()`**. The direct `setFraudProofVerifier` setter is
+  not the arming path (#243). Anchored releases **≥ 4.13.0** are refused for the
+  pre-r3b verifier, including when `EXPECTED_AGGREGATOR_VERSION` is set (#398).
+- **`OverIssueFraudProofVerifier-3.0.0`** (#468, #469) binds SP 4.14's parent
+  block hash (`blockhash(block.number - 1)`) and the OverIssue.v1 evidence rule.
+  The deploy gate admits **BLSAggregator ≥ 4.14.0** only, and the script refuses
+  every chain except Sepolia, OP Sepolia, and anvil. `MAX_SIGNERS` is **64**,
+  matching SP `MAX_VALIDATORS`. `scripts/cc89-e2e-finish.mjs` (the 4.11
+  three-argument `verify`) refuses to run. This verifier is for the release
+  after rc.8.
+- **DVTValidator-0.9.0 slash ABI** (#450). `queueSlashWithProof` /
+  `executeWithProof` take `bytes evidence` before `bytes proof`. The armed audit
+  path passes empty evidence. On 0.9.0 with no categories, slash-shaped
+  proposals revert, the preflights refuse, and nothing is broadcast.
+- **rc.8 re-registration sends nothing.** `--broadcast` is disabled; the script
+  uses no EOA key (#444). DVT's deploy-day output is a PoP export for SP step
+  A10.
+- **Price keeper is one entry.** `run.sh` runs `entries/<entry>.env`. The only
+  entry is **op-sepolia** (chain **11155420**, SP `0x3c73dd3c`,
+  SuperPaymaster-5.5.3, `--no-paymaster`, `--hard-max-fee-gwei 2`, **0.001 ETH**
+  floor). The Sepolia keeper is retired as of 2026-11-24 (#471). `install.sh`
+  installs only into a paused entry and leaves both jobs disabled (#473).
+  `keeperctl.sh <entry>` is status, pause, resume, restart, logs, dry-run
+  (#474).
+- **rc.8 pause path is the detector, not the pause job.** Detector preflight
+  expects the D2 pause job **not** loaded. An understaked operator is detected
+  on a **3600 s** interval and paused by a person using the `cast send` in the
+  alert (#434).
+
+### rc.8 / guardian re-registration and PoP export
+
+- **Owner-path re-registration for a successor aggregator** (#248). A new
+  `BLSAggregator` starts empty, and `popDigest` binds the PoP to
+  `address(this)`, so old PoPs do not carry over. The script refuses to run
+  unless it is the owner. Self-registration is not the fallback: measured
+  `getEffectiveStake` for the three Sepolia guardians was 0, and that path would
+  also move slots.
+- **Export without an owner key** (#385). `--export-pop` runs the gates,
+  simulates each call from the on-chain owner, and writes public data. The
+  export includes **`registerBLSPublicKey` calldata** so the manifest executor
+  does not re-encode the dry-run (#387).
+- **Fork-only fraud drill** (#386). `--export-fraud-drill` writes a valid case,
+  must-reject cases N1–N4, and the fork state. It holds no wallet. The export
+  refuses a verifier that is not the aggregator's active one, is not bound to
+  it, or uses a different domain.
+- **Pre-deployment `--plan` export** (#444). Addresses come from SP's frozen
+  plan. Read-only checks: both addresses empty, pin block hash, deployer nonce
+  unchanged since the pin, Registry code. `DOMAIN_NAME` and `TAG_POP` come from
+  `--sp-aggregator-source`. Output is SP's six-key `pop` entries plus
+  `popContext`. `--expect-owner` rejects `0x0` (#460). Node-file values print as
+  type and length only (`deploy/lib/redact.mjs`) (#461).
+- **`aggregatorSourceVersion`** is a top-level export field: the release string
+  `version()` returns in `--sp-aggregator-source` (#463). `sp-source` refuses a
+  bare CR (#464).
+- **Fresh deploy** (#466, #467). `--plan` accepts SP DeployLive's
+  `deploylive-pop-request/1`. The output format is unchanged. Predicted
+  addresses must be distinct, and `DVTValidator` must differ from the
+  aggregator. `node_dev_00{1,2,3}.json` are **testnet-only** guardian keys
+  (#465).
+- Deploy-day order and the settings table are in `docs/rc8-deploy-day-dvt.md`
+  (#437, #440). On Sepolia, rc.8 is a fresh Registry, aggregator, and
+  DVTValidator, not an upgrade of the existing proxy.
+
+### Pause detector and pause job
+
+- **Pause job** (#432, #433). `io.aastar.dvt-pause-job` every **600 s** calls
+  permissionless `pauseUnderstakedOperator` for configured understaked
+  operators, from a **separate signer**. Identity at the pinned block fails
+  closed (the signer is not an SP/Registry owner, pending owner, guardian,
+  aggregator, role owner, role holder, or reputation source). Cumulative cap:
+  **Sepolia 0.1 ETH**, **OP 0.02 ETH**. `sp-pin.json` is generated from SP
+  `23e9633d`. An inflow is an alert, not a halt.
+- **Read-only pause detector** (#434). Same inventory idea, every send path
+  removed. The RPC client allows six read methods. `check-pause-detector.mjs`
+  fails if signing, broadcast, key, or subprocess calls appear. A disagreement,
+  failed read, unconfirmed identity, or reorg is **unknown**, never clear.
+  Telegram alert is **PAUSE NEEDED** with the exact `cast send`.
+- **Dead-man** (#435, #438, #439). A heartbeat per completed round. A separate
+  **15-minute** job alerts after **2 h** of silence. The dead-man does not share
+  the detector's startup failure. Each round the detector reads
+  `deadman/status.json` and alerts **deadman** (missing, bad schema, stale **>
+  45 min**, future, a stop, or undelivered).
+- **Deploy-gate hardening** (#448, #452–#455, #457, #459). Daily second-provider
+  inventory cross-check, `startBlock` bound to SP's deployment, bundle identity
+  and a lockfile-exact bundle, undelivered alerts forwarded to the dead-man,
+  future heads refused. The bundle refuses packages the production `npm audit`
+  excepts and any `node_modules` outside its checked closure. Historical
+  `OperatorConfigured` signatures and every proxy `topic0` are classified.
+  Catch-up is bounded, with rate-limit backoff. `lockPort` must sit outside the
+  ephemeral range. `CROSS_CHECK_MAX_LAG_BLOCKS` is chosen for Sepolia's block
+  time (#448).
+
+### Price keeper
+
+- **Mac Mini keeper** (#384) with Telegram settings, remote status, and control.
+  Startup warns when the keeper is enabled and its alerts cannot be delivered;
+  the check is named **"configured"**, not "deliverable" (#377).
+- **External stale watch** (#391–#394). A supervisor on the Mini alerts by
+  Telegram. A changed failure set re-alerts; a shrinking set keeps the hourly
+  cap. Re-alert at once only for a **newly failing** item. Item names are not
+  glob-expanded. The flap trade-off is written down (#394).
+- **Per-entry layout** (#471–#474). Config lives under
+  `~/.config/aastar-price-keeper-<entry>/`. `entry.env`, `rpc.env`, `key.env`,
+  and `telegram.env` are parsed as data. The key must be `0x` + 64 hex and sign
+  as the address file. `status.mjs` reports **UNDETERMINED** when the signer is
+  not that account, when the RPC head is older than **300 s** or more than **60
+  s** ahead, or when a file it reads is not a regular file (#472). Resume
+  preflights mode **600** secrets and rolls a failed resume back to paused
+  (#474).
+
+### Committee validator, keeper, and ops
+
+- **Stake-aware snapshot** (#244). `snapshotEpoch(bytes32[])` must be the
+  complete active set (strictly increasing, every entry holds a slot, length
+  equals `activeCount`). Eligibility is decided in the keeper's snapshot
+  (`hasRole(ROLE_DVT)`, effective stake, no guardian exit, bootstrap
+  `!requireStake`), not in `validate()`, so validation still reads only this
+  contract's storage. The validator is not upgradeable.
+- **Both `snapshotEpoch` generations** (#249). Production Sepolia `0x1A8Db639`
+  only has the no-argument form. After #244 the keeper could not pin it:
+  `committeeActive()` true, `requiredQuorum()` the unsatisfiable sentinel,
+  **zero** epochs pinned. The keeper now selects the entry point from deployed
+  bytecode.
+- **`eth_getLogs` fallback** (#258). Event replay stays first. When the provider
+  rejects the range (Alchemy's free tier caps `eth_getLogs` at 10 blocks; the
+  keeper asks for 9000), the keeper uses `activeNodeIdsSorted()`.
+- **Liveness from chain state** (#288). A watchdog, on its own timer, reads
+  `lastLive`, head, and `livenessWindow` and attests once `head - lastLive` has
+  spent **window/3**. A cadence that cannot meet the window raises a latched
+  critical alert and **keeps attesting**. The window is checked against the
+  contract bounds **[100, 10000000]**. A repeat attest waits until the head
+  passes the block where this process saw its own attest.
+- **Committee health** (#250–#254, #259, #260, #287, #308, #309). Alert on the
+  committee state that had been silent. The health workflow no longer watches
+  one hard-coded address or reports OK while committee mode is off. An ad-hoc
+  dispatch cannot poison the production alert namespace. The keeper process is
+  supervised, not only monitored. `verify-prod-e2e` and the committee e2e drive
+  the committee path.
+- **Verifier rotation and heartbeat** (#261, #274, #281). A scheduled job
+  applies the rotation once the delay has matured. A local launchd heartbeat
+  covers this repo because Actions `schedule` fires sparsely. The public tunnel
+  has its own keepalive: healthy containers are not a live tunnel (#318).
+
+### Audit, watcher, and removals
+
+- **Node key check** (#378). `NodeKeyConsistencyService` compares the local key,
+  `node_state.publicKey`, and on-chain `registeredKeys(nodeId)`. An RPC error is
+  `unknown`. `nodeId == keccak256(pubkey)` is informational and does not decide
+  pass/fail. The result is an additive `keyConsistency` field on `GET /health`.
+  The check does not itself produce a signature, and it does not block startup.
+- **Evidence encoding kept.** M0 §3.1 `evidenceHash` vectors and Solidity parity
+  moved to `scripts/evidence/` (`check:evidence`); vectors stay byte-identical
+  (#405, #406). `check:sp-parity` is pinned to SP main, last to **`f2b2cd9b`**
+  (BLSAggregator-4.14.2, DVTValidator-0.9.0 unchanged from the earlier pin
+  `053117cc`) (#407, #449, #458).
+- **Guardian-watcher publication was built and then retired in this range**
+  (#396, #399–#413, #422, #425, #428, #430, #431); see _Removed_ below.
+- **Kept beside the removal:** `src/modules/audit` and the A7 fork / read-back
+  tools (#412, #414, #430). The #441 fork drill (`--drill-case`) executes its
+  cases and records the real `executeWithProof` wrapper for a watcher replay:
+  **43/43** on SP `f2b2cd9b` (#469).
+
+### Security fixes
+
+- Keeper and re-registration key handling above (#443, #444). Audit-address
+  startup refusal above (#442, #445, #446). PoP export redaction (#460, #461).
+- **npm audit.** #388 took the tree from **2 critical and 5 high** to none
+  (handlebars and multer overrides; ethers, `@noble/*`, and `@nestjs/core` did
+  not move). **4 low and 32 moderate** remained. The `fast-uri` override moved
+  **4.1.2 → 4.1.4** (#307). CI splits a **strict production** audit from a full
+  audit with one dated exception, **GHSA-fc5q-39xc-vjpf** (picomatch, no fixed
+  release), which fails CI by itself after **2026-12-17** (#451). The
+  pause-detector bundle refuses that exception (#452).
+- #310: an audit `exit 1` is no longer both "high-severity advisory" and "the
+  check did not run".
+
+### CI / dependencies
+
+- **Foundry is pinned to 1.7.1**, not nightly (#247).
+- **NestJS 11 → 12 in one commit** (#312): `@nestjs/common`, `core`,
+  `platform-express`, and `swagger` to `^12.0.1`; `@nestjs/config` `^4.0.4` →
+  `^12.0.0`. Split dependabot PRs #295, #297, and #301 could not install. #311
+  closed the lockfile conflicts for #293, #296, and #302 (`@jest/globals`
+  ^30.5.1, `@typescript-eslint/eslint-plugin` ^8.69.0 with the parser moved to
+  8.69.0, `@noble/hashes` range aligned to ^2.4.0).
+- **Dependabot bumps:** #196 `@types/node` 26.1.0→26.1.1; #197–#198 NestJS
+  11.1.27→11.1.28 (`platform-express`, `common`); #215 `actions/setup-node` 6→7;
+  #216 `@typescript-eslint/parser` 8.63.0→8.68.0; #217 `@nestjs/cli`
+  11.0.23→12.0.0; #218 prettier 3.9.4→3.9.6; #219 eslint 10.6.0→10.9.1; #220
+  `ws` 8.21.0→8.21.3; #292 jest 30.4.2→30.5.0; #294 uuid 14.0.1→14.0.2; #298
+  axios 1.18.1→1.20.0; #299 `actions/github-script` 7→9; #300 `@noble/curves`
+  2.2.0→2.4.0; #334 `prettier-plugin-solidity` 2.3.1→2.4.1; #364
+  `@nestjs/platform-express` 12.0.1→12.3.3; #367 `@types/node` 26.1.1→26.6.6.
+
+### Known limitations
+
+- **Empty evidence on the armed slash path** (#450). The M0 §3.1 slash body is
+  not what the armed path sends. On DVTValidator-0.9.0 with no categories,
+  slash-shaped proposals revert and the preflight does not broadcast.
+- **Verifier 3.0.0 is not the rc.8 arming verifier** (#468). The deploy script
+  admits only BLSAggregator ≥ 4.14.0 and only Sepolia, OP Sepolia, and anvil.
+  4.13.x has no parent-block-hash commitment (#398).
+- **The CC-97 floor is still over the frozen registered pool** unless the new
+  stake-aware validator from #244 is the one deployed. Committee mode off
+  (`epochLength == 0`) remains an account-layer concern (#246). The 1.15.0
+  limitation stands for any deployment that is still the pre-D2 contract.
+- **Pause detection does not pause.** The detector has no key and no broadcast
+  (#434). `CROSS_CHECK_MAX_LAG_BLOCKS` must be recomputed before another chain
+  (#448).
+- **picomatch GHSA-fc5q-39xc-vjpf** has no fixed release. The full-audit
+  exception expires **2026-12-17**; the production audit never applies it
+  (#451).
+- **DisclosureRegistry and the W2 publication never ran.** Detection that
+  remains is `src/modules/audit` plus the A7 tools (#430).
+
+### Docs
+
+Recorded, not new runtime behaviour: arming-gate measurements (#245, #255, #306,
+#313), the committee-off floor (#246), onboarding staking traps (#256), the N
+gate for slashing (#282), offline-penalty sketch (#284), pinned on-chain
+readings (#285), the M(N) verifier threshold (#286), tunnel blast radius (#319),
+handoff as of 2026-10-10 (#382), AOA-DVT-01 score-source and credit-OFF evidence
+(#383), M0 guardian accountability for SP 5.5.0 with **no on-chain slash**
+(#395, #421).
+
 ### Removed — guardian watcher W2\* publication and DisclosureRegistry (DSR 009967e4, 502ccd64)
 
 The author retired the 5.5.0 guardian watcher's on-chain publication. Nothing
