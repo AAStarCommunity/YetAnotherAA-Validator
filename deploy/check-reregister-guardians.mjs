@@ -1355,6 +1355,41 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
       [partials[0].file, partV, partials[2].file],
       /requestSha256/,
     ],
+    // clestons #478 B1: lenient-decode variants of valid calldata must not pass through.
+    [
+      "calldata with trailing bytes",
+      [
+        partials[0].file,
+        tamper(partials[1].file, j => (j.entry.calldata += "00")),
+        partials[2].file,
+      ],
+      /not the canonical/,
+    ],
+    [
+      "upper-case calldata hex",
+      [
+        partials[0].file,
+        tamper(
+          partials[1].file,
+          j => (j.entry.calldata = "0x" + j.entry.calldata.slice(2).toUpperCase())
+        ),
+        partials[2].file,
+      ],
+      /not the canonical/,
+    ],
+    [
+      "dirty high bits in the uint8 slot word",
+      [
+        partials[0].file,
+        // selector 4 + validator 32 + key 4x32 = byte 164: the slot word's first byte
+        tamper(partials[1].file, j => {
+          const c = j.entry.calldata;
+          j.entry.calldata = c.slice(0, 2 + 164 * 2) + "01" + c.slice(2 + 164 * 2 + 2);
+        }),
+        partials[2].file,
+      ],
+      /not the canonical|not DVTValidator/,
+    ],
   ];
   const badMerges = [];
   for (const [name, files, want] of mergeCases) {
@@ -1363,7 +1398,7 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
       badMerges.push(`${name}: ${r.stderr.trim().split("\n").slice(-1)[0]}`);
   }
   cell(
-    "merge: duplicate slot, missing slot, context mismatch, tampered signature, tampered digest, non-zero EIP-2537 padding and a foreign request's partial are all refused",
+    "merge: duplicate slot, missing slot, context mismatch, tampered signature, tampered digest, non-zero EIP-2537 padding, a foreign request's partial and non-canonical calldata (trailing bytes, upper-case, dirty slot word) are all refused",
     badMerges.length === 0,
     badMerges.join(" | ")
   );
@@ -1385,6 +1420,13 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
       )
     )
   );
+  const rosterKeyFile = join(dir, "roster-key.json");
+  const rosterKey = rosterOf(localNodes);
+  rosterKey.guardians[1] = {
+    ...rosterKey.guardians[1],
+    publicKeyEip2537: flipLast(rosterKey.guardians[1].publicKeyEip2537),
+  };
+  writeFileSync(rosterKeyFile, JSON.stringify(rosterKey));
   const rosterChainFile = join(dir, "roster-chain.json");
   writeFileSync(rosterChainFile, JSON.stringify(rosterOf(localNodes, 999)));
   const rosterBad = [];
@@ -1392,6 +1434,11 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
     ["swapped slots", rosterSwap, /is not the roster's/],
     ["a partial from a guardian not in the roster", rosterForeignFile, /not in the roster/],
     ["roster chainId mismatch", rosterChainFile, /is not the request's 1/],
+    [
+      "a roster key that differs from the partial's key",
+      rosterKeyFile,
+      /BLS key is not the roster's/,
+    ],
   ]) {
     const r = await run(
       mergeArgs(
@@ -1414,6 +1461,17 @@ fs.readFileSync(pathToFileURL(${JSON.stringify(c)}));
       join(dir, "m-noroster.json"),
       null
     )
+  );
+  const rOverwrite = await run(
+    mergeArgs(
+      partials.map(x => x.file),
+      partials[0].file
+    )
+  );
+  cell(
+    "merge: --export-pop naming one of the input partials is refused (clestons #478 L5)",
+    rOverwrite.status === 1 && /names one of the --merge input files/.test(rOverwrite.stderr),
+    rOverwrite.stderr.trim().split("\n").slice(-1)[0]
   );
   cell(
     "--merge without --roster is refused",

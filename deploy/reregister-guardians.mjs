@@ -349,6 +349,10 @@ if (MERGE_RAW !== undefined) {
     die("--merge needs a comma-separated list of dvt-pop-partial/1 files");
   }
   MERGE_FILES = MERGE_RAW.split(",").map(s => s.trim());
+  // clestons #478 L5: the output must not overwrite one of its own inputs.
+  if (EXPORT_FILE && MERGE_FILES.some(f => resolve(f) === resolve(EXPORT_FILE))) {
+    die("--export-pop names one of the --merge input files: write the merged export elsewhere");
+  }
   if (MERGE_FILES.some(f => f === "")) {
     die("--merge needs a comma-separated list of partial files with no empty entries");
   }
@@ -1280,6 +1284,20 @@ async function runMerge() {
     }
     const pkWords = [...cdPk];
     const popWords = [...cdPop];
+    // Canonical bytes only (clestons #478 B1): ethers decodes leniently (trailing bytes, upper-case hex,
+    // dirty high bits in the uint8 slot word), and merge writes e.calldata through verbatim. Re-encode
+    // the decoded values and require the exact all-in-one bytes.
+    const canonical = dvtIface.encodeFunctionData("registerBLSPublicKey", [
+      cdValidator,
+      pkWords,
+      cdSlot,
+      popWords,
+    ]);
+    if (canonical !== e.calldata) {
+      die(
+        `${file}: entry.calldata is not the canonical registerBLSPublicKey encoding of its own values`
+      );
+    }
     // The guardian roster: this slot's validator (from the calldata) and BLS key must be the roster
     // entry for that slot — a partial from a guardian that is not in the roster is refused.
     // Addresses compare case-insensitively; keys compare as case-insensitive hex.
