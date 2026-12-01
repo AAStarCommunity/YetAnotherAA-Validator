@@ -195,6 +195,11 @@ export default () => {
     x402AuthEnabled: process.env.X402_AUTH_ENABLED === "true",
     x402AuthSecret: process.env.X402_AUTH_SECRET || undefined,
     x402AuthTtlMs: parseInt(process.env.X402_AUTH_TTL_MS || "300000", 10),
+    // Optional per-asset MINIMUM settle amounts, comma-separated
+    // "<assetAddress>:<integer base units>" (e.g. "0x0b2C…:100000"). Unset/empty → no
+    // minimum. A malformed entry fails the x402 module CLOSED at bootstrap (the service
+    // parses and validates this raw string — kept raw here so config stays ethers-free).
+    x402MinAmounts: process.env.X402_MIN_AMOUNTS || undefined,
 
     // DVT Phase 2 (目标2) — autonomous audit of SuperPaymaster operators.
     // Opt-in; default off → behavior unchanged. When enabled, a background poll audits each

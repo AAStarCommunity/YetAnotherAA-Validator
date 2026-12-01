@@ -1,4 +1,6 @@
+import { jest } from "@jest/globals";
 import { ethers } from "ethers";
+import { Logger } from "@nestjs/common";
 import { X402FacilitatorService } from "../x402-facilitator.service.js";
 import {
   X402_AUTH_TYPES,
@@ -6,6 +8,8 @@ import {
   getX402FacilitatorDomain,
   getEip3009TokenDomain,
   computeEip3009Nonce,
+  computeSettlementId,
+  parseMinAmounts,
   rejectUnsupportedScheme,
 } from "../x402-facilitator.constants.js";
 
@@ -391,6 +395,381 @@ describe("X402FacilitatorService", () => {
       const dto = await directEnvelope();
       expect((await svc.verify(dto as any)).ok).toBe(false);
       expect((await svc.settle(dto as any)).ok).toBe(false);
+    });
+  });
+
+  // ---- #480 item 2: chain-correct EIP-3009 token domain (no more "USDC" default) ----
+  describe("chain-resolved EIP-3009 token domain (#480 item 2)", () => {
+    const OP_CHAIN_ID = 10;
+    // OP Mainnet USDC — its EIP-712 domain is name "USD Coin", version "2" (NOT "USDC").
+    const USDC_OP = "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85";
+
+    const coder = ethers.AbiCoder.defaultAbiCoder();
+    const sel = (sig: string) => ethers.id(sig).slice(0, 10);
+
+    interface MockBehavior {
+      eip712Domain?: { name: string; version: string } | "revert";
+      name?: string | "revert";
+      version?: string | "revert";
+    }
+
+    /** Minimal fake provider — ethers v6 view calls go through runner.call(tx); no network. */
+    function mockTokenProvider(behavior: MockBehavior) {
+      const calls: string[] = [];
+      return {
+        calls,
+        call: async (tx: { data: string }) => {
+          const data = tx.data;
+          calls.push(data.slice(0, 10));
+          if (data.startsWith(sel("eip712Domain()"))) {
+            if (!behavior.eip712Domain || behavior.eip712Domain === "revert")
+              throw new Error("execution reverted");
+            return coder.encode(
+              ["bytes1", "string", "string", "uint256", "address", "bytes32", "uint256[]"],
+              [
+                "0x01",
+                behavior.eip712Domain.name,
+                behavior.eip712Domain.version,
+                OP_CHAIN_ID,
+                USDC_OP,
+                ethers.ZeroHash,
+                [],
+              ]
+            );
+          }
+          if (data.startsWith(sel("name()"))) {
+            if (!behavior.name || behavior.name === "revert") throw new Error("execution reverted");
+            return coder.encode(["string"], [behavior.name]);
+          }
+          if (data.startsWith(sel("version()"))) {
+            if (!behavior.version || behavior.version === "revert")
+              throw new Error("execution reverted");
+            return coder.encode(["string"], [behavior.version]);
+          }
+          throw new Error("unexpected call " + data.slice(0, 10));
+        },
+      };
+    }
+
+    function makeOpService(provider: unknown) {
+      const svc = makeService({ x402ChainId: OP_CHAIN_ID });
+      (svc as any).provider = provider;
+      return svc;
+    }
+
+    /** EIP-3009 envelope on chain 10 signed under the given token domain; extra.name/version only when passed. */
+    async function opEnvelope(
+      signer: ethers.Wallet | ethers.HDNodeWallet,
+      domainName: string,
+      domainVersion: string,
+      opts: { amount?: bigint; extraName?: string; extraVersion?: string } = {}
+    ) {
+      const amount = opts.amount ?? 3_000_000n;
+      const maxFee = amount;
+      const salt = NONCE;
+      const effNonce = computeEip3009Nonce(PAY_TO, maxFee, salt);
+      const domain = {
+        name: domainName,
+        version: domainVersion,
+        chainId: OP_CHAIN_ID,
+        verifyingContract: USDC_OP,
+      };
+      const message = {
+        from: signer.address,
+        to: FACILITATOR, // EIP-3009 recipient is the facilitator contract
+        value: amount,
+        validAfter: 0n,
+        validBefore: BigInt(FUTURE),
+        nonce: effNonce,
+      };
+      const signature = await signer.signTypedData(domain, RECEIVE_WITH_AUTH_TYPES as any, message);
+      const extra: Record<string, unknown> = {
+        settlement: "eip-3009",
+        maxFee: maxFee.toString(),
+        salt,
+      };
+      if (opts.extraName !== undefined) extra.name = opts.extraName;
+      if (opts.extraVersion !== undefined) extra.version = opts.extraVersion;
+      return {
+        x402Version: 2,
+        paymentPayload: {
+          x402Version: 2,
+          payload: {
+            signature,
+            authorization: {
+              from: signer.address,
+              to: PAY_TO,
+              value: amount.toString(),
+              validAfter: "0",
+              validBefore: FUTURE.toString(),
+              nonce: salt,
+            },
+          },
+        },
+        paymentRequirements: {
+          scheme: "exact",
+          network: `eip155:${OP_CHAIN_ID}`,
+          asset: USDC_OP,
+          amount: amount.toString(),
+          payTo: PAY_TO,
+          maxTimeoutSeconds: 3600,
+          extra,
+        },
+      };
+    }
+
+    it("verifies a chain-10 USDC payment with extra.name/version absent (ERC-5267 read)", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const dto = await opEnvelope(wallet, "USD Coin", "2");
+      const provider = mockTokenProvider({ eip712Domain: { name: "USD Coin", version: "2" } });
+      const svc = makeOpService(provider);
+      const r = svc.normalize(dto as any);
+      if (!r.ok) throw new Error("normalize failed");
+      expect(r.payment.tokenName).toBeUndefined();
+      expect(r.payment.tokenVersion).toBeUndefined();
+      const v = await svc.verifySignatureOffChain(r.payment);
+      expect(v).toEqual({ ok: true, payer: wallet.address });
+      expect(provider.calls[0]).toBe(sel("eip712Domain()"));
+    });
+
+    it('rejects the same signature when the domain is assumed to be name "USDC"', async () => {
+      const wallet = ethers.Wallet.createRandom();
+      // Signed under "USD Coin"/"2" but the request claims "USDC"/"2" → wrong domain → reject.
+      const dto = await opEnvelope(wallet, "USD Coin", "2", {
+        extraName: "USDC",
+        extraVersion: "2",
+      });
+      const svc = makeOpService(
+        mockTokenProvider({ eip712Domain: { name: "USD Coin", version: "2" } })
+      );
+      const r = svc.normalize(dto as any);
+      if (!r.ok) throw new Error("normalize failed");
+      const v = await svc.verifySignatureOffChain(r.payment);
+      expect(v.ok).toBe(false);
+    });
+
+    it("explicit extra.name/extra.version wins over the chain read (no RPC needed)", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const dto = await opEnvelope(wallet, "USD Coin", "2", {
+        extraName: "USD Coin",
+        extraVersion: "2",
+      });
+      const provider = mockTokenProvider({ eip712Domain: { name: "WRONG", version: "9" } });
+      const svc = makeOpService(provider);
+      const r = svc.normalize(dto as any);
+      if (!r.ok) throw new Error("normalize failed");
+      const v = await svc.verifySignatureOffChain(r.payment);
+      expect(v).toEqual({ ok: true, payer: wallet.address });
+      expect(provider.calls).toHaveLength(0);
+    });
+
+    it("falls back to name()/version() when eip712Domain() is unsupported", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const dto = await opEnvelope(wallet, "USD Coin", "2");
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "2",
+      });
+      const svc = makeOpService(provider);
+      const r = svc.normalize(dto as any);
+      if (!r.ok) throw new Error("normalize failed");
+      const v = await svc.verifySignatureOffChain(r.payment);
+      expect(v).toEqual({ ok: true, payer: wallet.address });
+      expect(provider.calls).toContain(sel("name()"));
+      expect(provider.calls).toContain(sel("version()"));
+    });
+
+    it("fails with a clear reason when neither read works, and does NOT cache the failure", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const dto = await opEnvelope(wallet, "USD Coin", "2");
+      const behavior: MockBehavior = {
+        eip712Domain: "revert",
+        name: "revert",
+        version: "revert",
+      };
+      const provider = mockTokenProvider(behavior);
+      const svc = makeOpService(provider);
+      const r = svc.normalize(dto as any);
+      if (!r.ok) throw new Error("normalize failed");
+      const v1 = await svc.verifySignatureOffChain(r.payment);
+      expect(v1.ok).toBe(false);
+      if (v1.ok) return;
+      expect(v1.reason).toMatch(/cannot resolve EIP-712 domain for /);
+      expect(v1.reason).toMatch(/supply extra\.name\/extra\.version/);
+      // Failure must not be cached: once the token answers, the same payment verifies.
+      behavior.eip712Domain = { name: "USD Coin", version: "2" };
+      const v2 = await svc.verifySignatureOffChain(r.payment);
+      expect(v2).toEqual({ ok: true, payer: wallet.address });
+    });
+
+    it("caches a successful resolution per asset (no repeat RPC)", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const dto = await opEnvelope(wallet, "USD Coin", "2");
+      const behavior: MockBehavior = { eip712Domain: { name: "USD Coin", version: "2" } };
+      const provider = mockTokenProvider(behavior);
+      const svc = makeOpService(provider);
+      const r = svc.normalize(dto as any);
+      if (!r.ok) throw new Error("normalize failed");
+      expect((await svc.verifySignatureOffChain(r.payment)).ok).toBe(true);
+      const callsAfterFirst = provider.calls.length;
+      behavior.eip712Domain = "revert"; // a fresh chain read would now fail — cache must serve it
+      expect((await svc.verifySignatureOffChain(r.payment)).ok).toBe(true);
+      expect(provider.calls.length).toBe(callsAfterFirst);
+    });
+  });
+
+  // ---- #480 item 4: settlementId ----
+  describe("computeSettlementId / settle result (#480 item 4)", () => {
+    it("matches an independent AbiCoder+keccak256 vector (direct scheme, raw nonce)", () => {
+      const expected = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(
+          ["address", "address", "address", "uint256", "bytes32"],
+          [payer.address, PAY_TO, APNTS, 1_000_000n, NONCE]
+        )
+      );
+      expect(computeSettlementId(payer.address, PAY_TO, APNTS, 1_000_000n, NONCE)).toBe(expected);
+    });
+
+    it("matches an independent vector (eip-3009 scheme, effective nonce)", () => {
+      const eff = computeEip3009Nonce(PAY_TO, 2_000_000n, NONCE);
+      const expected = ethers.keccak256(
+        ethers.AbiCoder.defaultAbiCoder().encode(
+          ["address", "address", "address", "uint256", "bytes32"],
+          [payer.address, PAY_TO, USDC, 2_000_000n, eff]
+        )
+      );
+      expect(computeSettlementId(payer.address, PAY_TO, USDC, 2_000_000n, eff)).toBe(expected);
+    });
+
+    it("settle returns the settlementId of the effective nonce for both schemes", async () => {
+      const svc = makeService();
+      // Mock the operator wallet/contract so settle reaches sendSettle without network.
+      (svc as any).wallet = {
+        provider: { getFeeData: async () => ({ maxFeePerGas: 1n, maxPriorityFeePerGas: 1n }) },
+      };
+      (svc as any).contract = {
+        getFunction: () => async () => ({ hash: "0xdeadbeef", wait: async () => ({ status: 1 }) }),
+      };
+      const d = await svc.settle((await directEnvelope()) as any);
+      expect(d.ok).toBe(true);
+      if (!d.ok) return;
+      expect(d.txHash).toBe("0xdeadbeef");
+      expect(d.settlementId).toBe(
+        computeSettlementId(payer.address, PAY_TO, APNTS, 1_000_000n, NONCE)
+      );
+
+      const e = await svc.settle((await eip3009Envelope()) as any);
+      expect(e.ok).toBe(true);
+      if (!e.ok) return;
+      expect(e.settlementId).toBe(
+        computeSettlementId(
+          payer.address,
+          PAY_TO,
+          USDC,
+          2_000_000n,
+          computeEip3009Nonce(PAY_TO, 2_000_000n, NONCE)
+        )
+      );
+    });
+  });
+
+  // ---- #480 item 5: X402_MIN_AMOUNTS per-asset minimum ----
+  describe("X402_MIN_AMOUNTS per-asset minimum (#480 item 5)", () => {
+    const MIN = 100_000n;
+    const minCfg = { x402MinAmounts: `${USDC}:${MIN}` };
+
+    it("parseMinAmounts: empty → no minimum; malformed entry → null", () => {
+      expect(parseMinAmounts(undefined)?.size).toBe(0);
+      expect(parseMinAmounts("")?.size).toBe(0);
+      expect(parseMinAmounts(` ${USDC} : 100000 , `)?.get(USDC.toLowerCase())).toBe(100000n);
+      expect(parseMinAmounts("0x123:5")).toBeNull();
+      expect(parseMinAmounts(`${USDC}:-5`)).toBeNull();
+      expect(parseMinAmounts(`${USDC}:12.5`)).toBeNull();
+      expect(parseMinAmounts(`${USDC}:`)).toBeNull();
+      expect(parseMinAmounts(`:100`)).toBeNull();
+      expect(parseMinAmounts(`${USDC}:5,garbage`)).toBeNull();
+    });
+
+    it("rejects below / accepts equal / accepts above the minimum", async () => {
+      const svc = makeService(minCfg);
+      const below = svc.normalize((await eip3009Envelope(payer, { amount: MIN - 1n })) as any);
+      expect(below.ok).toBe(false);
+      if (!below.ok) {
+        expect(below.reason).toBe(`amount ${MIN - 1n} below minimum ${MIN} for asset ${USDC}`);
+      }
+      expect(svc.normalize((await eip3009Envelope(payer, { amount: MIN })) as any).ok).toBe(true);
+      expect(svc.normalize((await eip3009Envelope(payer, { amount: MIN + 1n })) as any).ok).toBe(
+        true
+      );
+    });
+
+    it("matches the configured asset case-insensitively", async () => {
+      // FACILITATOR is the mixed-case checksummed form; the request sends it lower-cased.
+      const svc = makeService({ x402MinAmounts: `${FACILITATOR}:50000` });
+      const dto = await eip3009Envelope(payer, { amount: 49_999n });
+      dto.paymentRequirements.asset = FACILITATOR.toLowerCase();
+      const r = svc.normalize(dto as any);
+      expect(r.ok).toBe(false);
+      if (!r.ok) expect(r.reason).toMatch(/below minimum 50000 for asset /);
+    });
+
+    it("leaves assets without a configured minimum unaffected", async () => {
+      const svc = makeService(minCfg);
+      // aPNTs (direct) has no minimum configured — even 1 base unit normalizes fine.
+      expect(svc.normalize((await directEnvelope(payer, { amount: 1n })) as any).ok).toBe(true);
+    });
+
+    it("verify and settle both reject a below-minimum payment identically", async () => {
+      const svc = makeService(minCfg);
+      (svc as any).wallet = {}; // make isEnabled() true without network
+      (svc as any).contract = {};
+      const dto = await eip3009Envelope(payer, { amount: MIN - 1n });
+      const v = await svc.verify(dto as any);
+      const s = await svc.settle(dto as any);
+      for (const r of [v, s]) {
+        expect(r.ok).toBe(false);
+        if (!r.ok) expect(r.reason).toMatch(/below minimum/);
+      }
+    });
+
+    it("advertises minAmounts in /supported extra only when configured", () => {
+      const withMin = makeService(minCfg).supported();
+      expect((withMin.kinds[0].extra as any).minAmounts).toEqual({
+        [USDC.toLowerCase()]: MIN.toString(),
+      });
+      const without = makeService().supported();
+      expect("minAmounts" in (without.kinds[0].extra as any)).toBe(false);
+    });
+
+    it("malformed X402_MIN_AMOUNTS fails the module CLOSED at bootstrap", () => {
+      const warn = jest.spyOn(Logger.prototype, "warn").mockImplementation(() => undefined);
+      try {
+        for (const bad of ["notanaddress:100", `${USDC}:12.5`, `${USDC}:`, ":100"]) {
+          const svc = makeService({
+            x402FacilitatorEnabled: true,
+            x402OperatorPk: "0x" + "33".repeat(32),
+            x402RpcUrl: "http://localhost:8545",
+            x402MinAmounts: bad,
+          });
+          svc.onApplicationBootstrap();
+          expect(svc.isEnabled()).toBe(false);
+        }
+        expect(warn).toHaveBeenCalledWith(expect.stringMatching(/X402_MIN_AMOUNTS/));
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it("valid X402_MIN_AMOUNTS boots enabled", () => {
+      const svc = makeService({
+        x402FacilitatorEnabled: true,
+        x402OperatorPk: "0x" + "33".repeat(32),
+        x402RpcUrl: "http://localhost:8545",
+        x402MinAmounts: `${USDC}:100000`,
+      });
+      svc.onApplicationBootstrap();
+      expect(svc.isEnabled()).toBe(true);
     });
   });
 });

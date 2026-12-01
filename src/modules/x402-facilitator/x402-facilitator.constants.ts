@@ -72,6 +72,18 @@ export const ERC1271_ABI = [
   "function isValidSignature(bytes32 hash,bytes signature) view returns (bytes4)",
 ] as const;
 
+/**
+ * ERC-5267 `eip712Domain()` plus the ERC-20 `name()`/`version()` metadata reads, used to
+ * resolve an EIP-3009 token's EIP-712 domain from chain when the request does not carry
+ * `extra.name`/`extra.version` (#480 item 2). Resolution order: eip712Domain() first,
+ * name()+version() fallback.
+ */
+export const TOKEN_DOMAIN_ABI = [
+  "function eip712Domain() view returns (bytes1 fields, string name, string version, uint256 chainId, address verifyingContract, bytes32 salt, uint256[] extensions)",
+  "function name() view returns (string)",
+  "function version() view returns (string)",
+] as const;
+
 /** EIP-1271 magic value returned by `isValidSignature` for a valid signature. */
 export const ERC1271_MAGIC_VALUE = "0x1626ba7e";
 
@@ -172,6 +184,50 @@ export function computeEip3009Nonce(to: string, maxFee: bigint, salt: string): s
 }
 
 /**
+ * Mirror X402Facilitator's settlement id (#480 item 4):
+ *   settlementId = keccak256(abi.encode(address from, address to, address asset, uint256 amount, bytes32 nonce))
+ * where `nonce` is the EFFECTIVE nonce (direct: raw nonce; eip-3009: the derived
+ * keccak256(to, maxFee, salt) — exactly `effectiveNonce(p)`) and `to` is the final
+ * recipient (payTo). Must stay byte-identical to Solidity `abi.encode(address,address,address,uint256,bytes32)`.
+ */
+export function computeSettlementId(
+  from: string,
+  to: string,
+  asset: string,
+  amount: bigint,
+  nonce: string
+): string {
+  return ethers.keccak256(
+    ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "address", "address", "uint256", "bytes32"],
+      [from, to, asset, amount, nonce]
+    )
+  );
+}
+
+/**
+ * Parse X402_MIN_AMOUNTS ("<assetAddress>:<integer base units>,…") into a lower-cased
+ * asset → minimum map (#480 item 5). Returns null when ANY entry is malformed (bad
+ * address or non-integer amount) — the caller fails closed on null. Empty/unset → empty
+ * map (no minimum, current behavior).
+ */
+export function parseMinAmounts(raw: string | undefined): Map<string, bigint> | null {
+  const out = new Map<string, bigint>();
+  if (!raw) return out;
+  for (const entry of raw.split(",")) {
+    const trimmed = entry.trim();
+    if (trimmed.length === 0) continue;
+    const sep = trimmed.lastIndexOf(":");
+    if (sep <= 0 || sep === trimmed.length - 1) return null;
+    const addr = trimmed.slice(0, sep).trim();
+    const amountStr = trimmed.slice(sep + 1).trim();
+    if (!ethers.isAddress(addr) || !/^\d+$/.test(amountStr)) return null;
+    out.set(addr.toLowerCase(), BigInt(amountStr));
+  }
+  return out;
+}
+
+/**
  * AAStar Sepolia defaults (v5.4.1-rc.1, per issue #130). All overridable via env so
  * a community operator can point the module at a different deployment without code
  * changes. The two default supported assets are xPNTs variants settled via the
@@ -194,4 +250,4 @@ export type VerifyResult = { ok: true; payer: string } | { ok: false; reason: st
 
 /** Discriminated result of an on-chain settle attempt. */
 export type SettleResult =
-  { ok: true; txHash: string; payer: string } | { ok: false; reason: string };
+  { ok: true; txHash: string; payer: string; settlementId: string } | { ok: false; reason: string };

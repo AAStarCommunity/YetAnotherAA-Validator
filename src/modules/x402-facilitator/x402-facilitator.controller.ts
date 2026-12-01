@@ -57,6 +57,7 @@ export class X402FacilitatorController {
     transaction?: string;
     network?: string;
     payer?: string;
+    settlementId?: string;
     errorReason?: string;
   }> {
     this.assertEnabled();
@@ -67,6 +68,7 @@ export class X402FacilitatorController {
           transaction: result.txHash,
           network: this.service.networkId(),
           payer: result.payer,
+          settlementId: result.settlementId,
         }
       : { success: false, errorReason: result.reason };
   }

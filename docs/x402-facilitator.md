@@ -78,7 +78,7 @@ node". The optional HMAC guard (§4) may pre-empt `/settle` with 402/400/403.
 { "isValid": false, "invalidReason": "Nonce already used" }
 
 // /settle → SettleResponse
-{ "success": true, "transaction": "0x…txhash", "network": "eip155:11155111", "payer": "0x…" }
+{ "success": true, "transaction": "0x…txhash", "network": "eip155:11155111", "payer": "0x…", "settlementId": "0x…" }
 { "success": false, "errorReason": "settlement reverted (tx 0x…)" }
 
 // /supported → FacilitatorSupported
@@ -92,12 +92,18 @@ node". The optional HMAC guard (§4) may pre-empt `/settle` with 402/400/403.
       "assets": ["0x696a73…", "0xe6579a…"],   // lower-cased xPNTs (direct)
       "feeBPS": 200,
       "facilitatorContract": "0xfe1DB01e…",
-      "operator": "0x…"
+      "operator": "0x…",
+      "minAmounts": { "0x0b2c…": "100000" }   // only present when X402_MIN_AMOUNTS is set
     }
   }],
   "extensions": []
 }
 ```
+
+`settlementId` in the `/settle` success body is
+`keccak256(abi.encode(from, payTo, asset, amount, effectiveNonce))` — the same
+value the `X402Facilitator` contract computes and returns, derived off-chain
+from the normalized payment (effective nonce per §2; no extra RPC on settle).
 
 ---
 
@@ -112,8 +118,24 @@ module reads the following OPTIONAL fields from `extra`:
 | `settlement` | `"direct"` \| `"eip-3009"` | auto: `asset ∈ X402_SUPPORTED_ASSETS` ? `direct` : `eip-3009` | which on-chain call                     |
 | `maxFee`     | decimal string             | `amount`                                                      | payer-approved fee cap (M-1)            |
 | `salt`       | `0x`+64 hex                | `authorization.nonce`                                         | EIP-3009 nonce preimage                 |
-| `name`       | string                     | `"USDC"`                                                      | EIP-712 token domain name (eip-3009)    |
-| `version`    | string                     | `"2"`                                                         | EIP-712 token domain version (eip-3009) |
+| `name`       | string                     | chain-resolved (see below)                                    | EIP-712 token domain name (eip-3009)    |
+| `version`    | string                     | chain-resolved (see below)                                    | EIP-712 token domain version (eip-3009) |
+
+### EIP-3009 token domain resolution (eip-3009 scheme only)
+
+An explicit `extra.name` / `extra.version` always wins. When either is absent,
+the node resolves the domain **from chain** (never silently defaults to
+`"USDC"`/`"2"` — wrong e.g. for OP Mainnet USDC, whose domain is
+`"USD Coin"`/`"2"`):
+
+1. ERC-5267 `eip712Domain()` on the token → use its `name`/`version`;
+2. else `name()` + `version()` view calls;
+3. else verify/settle fail with
+   `cannot resolve EIP-712 domain for <asset>: supply extra.name/extra.version`.
+
+Successful resolutions are cached per lower-cased asset for the process lifetime
+(bounded at 256 entries, oldest evicted); failures are never cached. Resolution
+happens only in the verify path — settle needs no domain and adds no RPC.
 
 `permit2` is rejected by the **shared scheme guard**
 (`rejectUnsupportedScheme`), which both `/verify` and `/settle` funnel through
@@ -149,9 +171,10 @@ EIP-712 domains:
 
 - **direct**:
   `name="X402Facilitator", version="1", verifyingContract = facilitator`.
-- **eip-3009**: the token's own domain (`name`/`version` from `extra`, default
-  USDC `"USDC"`/`"2"`), `verifyingContract = asset`, recipient `to` = the
-  facilitator contract (`receiveWithAuthorization` forces `msg.sender == to`).
+- **eip-3009**: the token's own domain (`name`/`version` from `extra` when
+  present, otherwise resolved from chain per §2), `verifyingContract = asset`,
+  recipient `to` = the facilitator contract (`receiveWithAuthorization` forces
+  `msg.sender == to`).
 
 `/verify` recovers EOA signatures off-chain and falls back to an on-chain
 **ERC-1271** `isValidSignature` check for AirAccount passkey / smart accounts,
@@ -230,7 +253,17 @@ X402_RPC_URL=https://…          # falls back to ETH_RPC_URL
 X402_AUTH_ENABLED=true
 X402_AUTH_SECRET=<32-byte random>
 X402_AUTH_TTL_MS=300000
+# Optional per-asset MINIMUM settle amounts: "<assetAddress>:<integer base units>,…".
+# Unset/empty → no minimum. A malformed entry fails the x402 module CLOSED at startup.
+X402_MIN_AMOUNTS=0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85:100000
 ```
+
+With `X402_MIN_AMOUNTS` set, `/verify` and `/settle` both reject (identically,
+in `normalize`) any payment whose `amount` is below the configured minimum for
+its asset (address compare case-insensitive):
+`amount <amount> below minimum <min> for asset <asset>`. Configured minima are
+advertised in `/supported` `extra.minAmounts` as
+`{ "<lowercased asset>": "<min>" }`.
 
 | Default asset | Token | Sepolia address                              | Scheme   |
 | ------------- | ----- | -------------------------------------------- | -------- |
