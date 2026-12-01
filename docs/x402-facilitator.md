@@ -143,11 +143,12 @@ whose domain is `"USD Coin"`/`"2"`) — and caches the entry
    node's chain, verifyingContract = the asset (case-insensitive), and non-empty
    name/version ≤ 128 chars. The entry's `separator` is
    `hashDomain({name, version, chainId, asset})`.
-2. If `eip712Domain()` reverts: `name()`, `version()`, `DOMAIN_SEPARATOR()` are
-   read in parallel. A field whose call **reverted** is simply absent from the
-   entry; `separator` = the `DOMAIN_SEPARATOR()` value when it returned a
-   32-byte hex. `name()` may be a display name that differs from the signing
-   name, so the lookup does not compare them; the per-request check below does.
+2. If `eip712Domain()` fails with `CALL_EXCEPTION` (a revert, or an error ethers
+   cannot tell from one): `name()`, `version()`, `DOMAIN_SEPARATOR()` are read
+   in parallel. A field whose call **reverted** is simply absent from the entry;
+   `separator` = the `DOMAIN_SEPARATOR()` value when it returned a 32-byte hex.
+   `name()` may be a display name that differs from the signing name, so the
+   lookup does not compare them; the per-request check below does.
 
 Error classes: only a genuine revert means "method not supported" (field absent
 / legacy fallback). ethers v6 reports every `eth_call` JSON-RPC error as
@@ -169,12 +170,14 @@ supplies **both** `extra.name` and `extra.version`, verify reads neither the
 chain nor the cache, so its verdict never depends on cache state; the token
 re-checks the signature on-chain at settle.
 
-Successful lookups are cached for a **1-hour TTL** (entry replaced wholesale on
-refresh), bounded at 256 entries (oldest evicted at insert); concurrent lookups
-for one asset share a single in-flight RPC round (a failure reaches all current
-waiters and is not cached, so a later request retries). Resolution happens
-**only in the verify path** — settle does not read the token domain and adds no
-RPC for it.
+Successful lookups that yield a `separator` are cached for a **1-hour TTL**; an
+entry without one is used for that request only and never cached, so a
+misclassified RPC error cannot switch off the separator check for later
+requests. Cached entries are replaced wholesale on refresh and bounded at 256
+entries (oldest evicted at insert); concurrent lookups for one asset share a
+single in-flight RPC round (a failure reaches all current waiters and is not
+cached, so a later request retries). Resolution happens **only in the verify
+path** — settle does not read the token domain and adds no RPC for it.
 
 `permit2` is rejected by the **shared scheme guard**
 (`rejectUnsupportedScheme`), which both `/verify` and `/settle` funnel through

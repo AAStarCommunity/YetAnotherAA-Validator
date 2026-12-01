@@ -430,6 +430,7 @@ describe("X402FacilitatorService", () => {
       message?: string;
       data?: string | null; // ethers CALL_EXCEPTION revert data (null on transport errors)
       rpcMessage?: string; // node JSON-RPC error message, surfaced by ethers as info.error.message
+      rpcCode?: number; // node JSON-RPC error code (3 = execution reverted, -32603 = internal)
     }
 
     type MockValue = string | "revert" | MockError;
@@ -447,12 +448,15 @@ describe("X402FacilitatorService", () => {
       code: string,
       message = "execution reverted",
       data: string | null = null,
-      rpcMessage: string | undefined = code === "CALL_EXCEPTION" ? "execution reverted" : undefined
+      rpcMessage: string | undefined = code === "CALL_EXCEPTION" ? "execution reverted" : undefined,
+      rpcCode = 3
     ): never {
       throw Object.assign(new Error(message), {
         code,
         data,
-        ...(rpcMessage !== undefined ? { info: { error: { code: 3, message: rpcMessage } } } : {}),
+        ...(rpcMessage !== undefined
+          ? { info: { error: { code: rpcCode, message: rpcMessage } } }
+          : {}),
       });
     }
 
@@ -468,7 +472,7 @@ describe("X402FacilitatorService", () => {
       const calls: string[] = [];
       const handle = (v: MockValue | MockEip5267 | undefined, encode: () => string): string => {
         const err = behaviorError(v);
-        if (err) throwCoded(err.code, err.message, err.data ?? null, err.rpcMessage);
+        if (err) throwCoded(err.code, err.message, err.data ?? null, err.rpcMessage, err.rpcCode);
         return encode();
       };
       return {
@@ -711,6 +715,7 @@ describe("X402FacilitatorService", () => {
         message: "missing revert data",
         data: null,
         rpcMessage: "upstream timeout",
+        rpcCode: -32603,
       };
       const provider = mockTokenProvider({
         eip712Domain: "revert",
@@ -726,6 +731,48 @@ describe("X402FacilitatorService", () => {
       if (v.ok) return;
       expect(v.reason).toMatch(/cannot resolve EIP-712 domain for /);
       expect((svc as any).tokenDomainCache.size).toBe(0);
+    });
+
+    it("never caches an entry without a separator: a transport error misread as a revert affects only that request", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      // -32603 whose message happens to contain "revert" — classified as a revert.
+      const ambiguous: MockError = {
+        code: "CALL_EXCEPTION",
+        data: null,
+        rpcMessage: "upstream timeout while retrieving revert data",
+        rpcCode: -32603,
+      };
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: ambiguous,
+      });
+      const svc = makeOpService(provider);
+      const v = await verifyOp(svc, await opEnvelope(wallet, "USD Coin", "2"));
+      expect(v).toEqual({ ok: true, payer: wallet.address });
+      expect((svc as any).tokenDomainCache.size).toBe(0);
+      // The next request re-reads the chain instead of reusing a separator-less entry.
+      await verifyOp(svc, await opEnvelope(wallet, "USD Coin", "2"));
+      expect(count(provider, "DOMAIN_SEPARATOR()")).toBe(2);
+    });
+
+    it("falls back to the legacy path when eip712Domain() fails with a wrapped revert (CALL_EXCEPTION, no revert evidence)", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const provider = mockTokenProvider({
+        eip712Domain: {
+          code: "CALL_EXCEPTION",
+          data: null,
+          rpcMessage: "Internal JSON-RPC error.",
+          rpcCode: -32603,
+        },
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
+      });
+      const svc = makeOpService(provider);
+      const v = await verifyOp(svc, await opEnvelope(wallet, "USD Coin", "2"));
+      expect(v).toEqual({ ok: true, payer: wallet.address });
     });
 
     it("accepts revert data '0x' as a genuine revert (legacy fallback still works)", async () => {

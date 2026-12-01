@@ -530,7 +530,11 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       this.tokenDomainInFlight.set(key, pending);
       try {
         const r = await pending;
-        if (r.ok) this.insertTokenDomainCache(key, r.entry);
+        // Cache only entries that carry a separator. An entry without one (no
+        // DOMAIN_SEPARATOR(), or a read misclassified as a revert) is used for this
+        // request only, so an error misclassification can never switch off the
+        // separator check for later requests.
+        if (r.ok && r.entry.separator !== undefined) this.insertTokenDomainCache(key, r.entry);
         return r;
       } finally {
         this.tokenDomainInFlight.delete(key);
@@ -587,7 +591,9 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
     try {
       raw = await token.eip712Domain();
     } catch (e) {
-      if (!isRevert(e)) return fail(shortError(e));
+      // Any CALL_EXCEPTION (revert or not) → legacy path: it is safe because the
+      // legacy result is separator-checked per request and only cached with a separator.
+      if ((e as { code?: unknown })?.code !== "CALL_EXCEPTION") return fail(shortError(e));
       raw = undefined; // reverted / not implemented → legacy path below
     }
     if (raw !== undefined) {
