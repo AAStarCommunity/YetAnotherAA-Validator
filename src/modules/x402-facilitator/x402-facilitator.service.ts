@@ -63,6 +63,21 @@ interface TokenDomainEntry {
   expiresAt: number;
 }
 
+/**
+ * True only for a genuine contract revert ("method not supported"). ethers v6 maps
+ * EVERY eth_call JSON-RPC error to CALL_EXCEPTION — including transport failures
+ * such as `-32603 upstream timeout` (data null) — so the code alone is ambiguous.
+ * A revert carries revert data (hex string, possibly "0x") or a node message that
+ * says "revert" (e.g. `{code:3,message:"execution reverted"}` on OP RPCs).
+ */
+function isRevert(e: unknown): boolean {
+  const err = e as { code?: unknown; data?: unknown; info?: { error?: { message?: unknown } } };
+  if (err?.code !== "CALL_EXCEPTION") return false;
+  if (typeof err.data === "string" && /^0x[0-9a-fA-F]*$/.test(err.data)) return true;
+  const msg = err.info?.error?.message;
+  return typeof msg === "string" && /revert/i.test(msg);
+}
+
 /** Short reason from an ethers error: its `code` when present, else a trimmed message. */
 function shortError(e: unknown): string {
   const code = (e as { code?: unknown })?.code;
@@ -475,7 +490,12 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
     // When the chain told us the domain hash, EVERY request's candidate domain must
     // reproduce it (cold, warm, or shared) — catches a wrong explicit name/version.
     if (entry?.separator !== undefined) {
-      const candidate = ethers.TypedDataEncoder.hashDomain(domain);
+      let candidate: string;
+      try {
+        candidate = ethers.TypedDataEncoder.hashDomain(domain);
+      } catch {
+        return { ok: false, reason: `invalid EIP-712 domain for ${p.asset}` };
+      }
       if (candidate.toLowerCase() !== entry.separator.toLowerCase()) {
         return { ok: false, reason: `EIP-712 domain mismatch for ${p.asset}` };
       }
@@ -546,7 +566,7 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
    * `asset` (#480 item 2). ERC-5267 `eip712Domain()` is tried first and validated
    * as ONE unit with `fields === 0x0f` EXACTLY (any other bitmap — incl. salt or
    * reserved bits like 0x2f — is a reject, never a fallback). A revert
-   * (ethers code CALL_EXCEPTION = "method not supported") falls back to
+   * (isRevert(): CALL_EXCEPTION with revert evidence = "method not supported") falls back to
    * `name()`/`version()`/`DOMAIN_SEPARATOR()` read in parallel, where a reverted
    * field is simply ABSENT from the entry. ANY other error on ANY read (timeout,
    * NETWORK_ERROR, BAD_DATA, …) fails the whole lookup — nothing is cached.
@@ -567,7 +587,7 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
     try {
       raw = await token.eip712Domain();
     } catch (e) {
-      if ((e as { code?: string })?.code !== "CALL_EXCEPTION") return fail(shortError(e));
+      if (!isRevert(e)) return fail(shortError(e));
       raw = undefined; // reverted / not implemented → legacy path below
     }
     if (raw !== undefined) {
@@ -629,8 +649,7 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       token.DOMAIN_SEPARATOR() as Promise<unknown>,
     ]);
     for (const r of [nameR, versionR, sepR]) {
-      if (r.status === "rejected" && (r.reason as { code?: string })?.code !== "CALL_EXCEPTION")
-        return fail(shortError(r.reason));
+      if (r.status === "rejected" && !isRevert(r.reason)) return fail(shortError(r.reason));
     }
     let name: string | undefined;
     let version: string | undefined;
@@ -651,18 +670,9 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       const sep = sepR.value;
       if (typeof sep === "string" && /^0x[0-9a-fA-F]{64}$/.test(sep)) separator = sep;
     }
-    // Cross-check the resolved domain against DOMAIN_SEPARATOR() when all three are
-    // known — mismatch fails the whole lookup.
-    if (name !== undefined && version !== undefined && separator !== undefined) {
-      const expected = ethers.TypedDataEncoder.hashDomain({
-        name,
-        version,
-        chainId: this.chainId,
-        verifyingContract: asset,
-      });
-      if (expected.toLowerCase() !== separator.toLowerCase())
-        return fail("DOMAIN_SEPARATOR mismatch");
-    }
+    // No lookup-level name/version-vs-separator check: name() may be a display name
+    // that differs from the signing name, and a request may supply the correct one.
+    // The per-request candidate check in verifySignatureOffChain enforces the separator.
     return {
       ok: true,
       entry: {

@@ -143,15 +143,18 @@ whose domain is `"USD Coin"`/`"2"`) — and caches the entry
    node's chain, verifyingContract = the asset (case-insensitive), and non-empty
    name/version ≤ 128 chars. The entry's `separator` is
    `hashDomain({name, version, chainId, asset})`.
-2. If `eip712Domain()` reverts (ethers code `CALL_EXCEPTION` = "method not
-   supported"): `name()`, `version()`, `DOMAIN_SEPARATOR()` are read in
-   parallel. A field whose call **reverted** is simply absent from the entry;
-   `separator` = the `DOMAIN_SEPARATOR()` value when it returned a 32-byte hex.
-   If name, version AND separator are all present but `hashDomain(...)` ≠
-   `DOMAIN_SEPARATOR()` → the whole lookup fails (`DOMAIN_SEPARATOR mismatch`).
+2. If `eip712Domain()` reverts: `name()`, `version()`, `DOMAIN_SEPARATOR()` are
+   read in parallel. A field whose call **reverted** is simply absent from the
+   entry; `separator` = the `DOMAIN_SEPARATOR()` value when it returned a
+   32-byte hex. `name()` may be a display name that differs from the signing
+   name, so the lookup does not compare them; the per-request check below does.
 
-Error classes: a revert on any read means "method not supported" (field absent /
-legacy fallback). **Any other error** on **any** read (timeout, NETWORK_ERROR,
+Error classes: only a genuine revert means "method not supported" (field absent
+/ legacy fallback). ethers v6 reports every `eth_call` JSON-RPC error as
+`CALL_EXCEPTION`, so a revert is recognised by revert data (hex, possibly `0x`)
+or a node message containing "revert" (OP RPCs:
+`{code:3,message:"execution reverted"}`); e.g. `-32603 upstream timeout` is not
+a revert. **Any other error** on **any** read (timeout, NETWORK_ERROR,
 SERVER_ERROR, BAD_DATA, …) fails the whole lookup with
 `cannot resolve EIP-712 domain for <asset>: <short reason>` and caches nothing.
 

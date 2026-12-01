@@ -428,6 +428,8 @@ describe("X402FacilitatorService", () => {
     interface MockError {
       code: string; // ethers-like error code, e.g. "CALL_EXCEPTION", "TIMEOUT", "BAD_DATA"
       message?: string;
+      data?: string | null; // ethers CALL_EXCEPTION revert data (null on transport errors)
+      rpcMessage?: string; // node JSON-RPC error message, surfaced by ethers as info.error.message
     }
 
     type MockValue = string | "revert" | MockError;
@@ -439,8 +441,19 @@ describe("X402FacilitatorService", () => {
       domainSeparator?: MockValue;
     }
 
-    function throwCoded(code: string, message = "execution reverted"): never {
-      throw Object.assign(new Error(message), { code });
+    // Default shape = a real empty revert as ethers v6 reports it from OP RPCs:
+    // CALL_EXCEPTION, data null, info.error {code:3,message:"execution reverted"}.
+    function throwCoded(
+      code: string,
+      message = "execution reverted",
+      data: string | null = null,
+      rpcMessage: string | undefined = code === "CALL_EXCEPTION" ? "execution reverted" : undefined
+    ): never {
+      throw Object.assign(new Error(message), {
+        code,
+        data,
+        ...(rpcMessage !== undefined ? { info: { error: { code: 3, message: rpcMessage } } } : {}),
+      });
     }
 
     /** Resolve a mock behavior entry into either a thrown coded error or a value. */
@@ -455,7 +468,7 @@ describe("X402FacilitatorService", () => {
       const calls: string[] = [];
       const handle = (v: MockValue | MockEip5267 | undefined, encode: () => string): string => {
         const err = behaviorError(v);
-        if (err) throwCoded(err.code, err.message);
+        if (err) throwCoded(err.code, err.message, err.data ?? null, err.rpcMessage);
         return encode();
       };
       return {
@@ -688,8 +701,79 @@ describe("X402FacilitatorService", () => {
       const v = await verifyOp(svc, dto);
       expect(v.ok).toBe(false);
       if (v.ok) return;
+      expect(v.reason).toMatch(/EIP-712 domain mismatch for /);
+    });
+
+    it("treats CALL_EXCEPTION without revert evidence (e.g. -32603 upstream timeout) as a failed lookup, not 'unsupported', and caches nothing", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const timeout: MockError = {
+        code: "CALL_EXCEPTION",
+        message: "missing revert data",
+        data: null,
+        rpcMessage: "upstream timeout",
+      };
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: timeout,
+      });
+      const svc = makeOpService(provider);
+      // Supplies the WRONG version; were the separator silently dropped it would pass.
+      const dto = await opEnvelope(wallet, "USD Coin", "3", { extraVersion: "3" });
+      const v = await verifyOp(svc, dto);
+      expect(v.ok).toBe(false);
+      if (v.ok) return;
       expect(v.reason).toMatch(/cannot resolve EIP-712 domain for /);
-      expect(v.reason).toMatch(/DOMAIN_SEPARATOR mismatch/);
+      expect((svc as any).tokenDomainCache.size).toBe(0);
+    });
+
+    it("accepts revert data '0x' as a genuine revert (legacy fallback still works)", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: { code: "CALL_EXCEPTION", data: "0x", rpcMessage: "" },
+      });
+      const svc = makeOpService(provider);
+      const v = await verifyOp(svc, await opEnvelope(wallet, "USD Coin", "2"));
+      expect(v).toEqual({ ok: true, payer: wallet.address });
+    });
+
+    it("name() returning a display name: rejected without extra.name, accepted with the correct explicit signing name", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin (Display)",
+        version: "2",
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
+      });
+      const svc = makeOpService(provider);
+      const bare = await verifyOp(svc, await opEnvelope(wallet, "USD Coin", "2"));
+      expect(bare.ok).toBe(false);
+      if (!bare.ok) expect(bare.reason).toMatch(/EIP-712 domain mismatch for /);
+      const named = await verifyOp(
+        svc,
+        await opEnvelope(wallet, "USD Coin", "2", { extraName: "USD Coin" })
+      );
+      expect(named).toEqual({ ok: true, payer: wallet.address });
+    });
+
+    it("returns an invalid-domain reason (no throw) for an explicit name that cannot be UTF-8 encoded", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
+      });
+      const svc = makeOpService(provider);
+      const dto = await opEnvelope(wallet, "USD Coin", "2");
+      (dto as any).paymentRequirements.extra.name = "bad\ud800";
+      const v = await verifyOp(svc, dto);
+      expect(v.ok).toBe(false);
+      if (!v.ok) expect(v.reason).toMatch(/invalid EIP-712 domain for /);
     });
 
     it("rejects a warm-cache request with a WRONG explicit version on a token with DOMAIN_SEPARATOR (order-dependence regression)", async () => {
