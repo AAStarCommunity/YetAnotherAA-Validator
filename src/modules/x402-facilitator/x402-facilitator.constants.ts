@@ -65,6 +65,9 @@ export const X402_FACILITATOR_ABI = [
   "function x402NonceKey(address asset,address from,bytes32 nonce) pure returns (bytes32)",
   "function facilitatorFeeBPS() view returns (uint256)",
   "function version() pure returns (string)",
+  // Emitted by _payoutX402 on every successful settlement; /settle requires a
+  // matching log in the mined receipt before reporting success (#480 review B).
+  "event X402PaymentSettled(address indexed from, address indexed to, address asset, uint256 amount, uint256 fee, bytes32 nonce)",
 ] as const;
 
 /** Minimal ERC-1271 ABI for the optional on-chain smart-account signature fallback in verify. */
@@ -73,15 +76,17 @@ export const ERC1271_ABI = [
 ] as const;
 
 /**
- * ERC-5267 `eip712Domain()` plus the ERC-20 `name()`/`version()` metadata reads, used to
- * resolve an EIP-3009 token's EIP-712 domain from chain when the request does not carry
- * `extra.name`/`extra.version` (#480 item 2). Resolution order: eip712Domain() first,
- * name()+version() fallback.
+ * ERC-5267 `eip712Domain()` plus the ERC-20 `name()`/`version()` metadata reads and the
+ * OZ-style `DOMAIN_SEPARATOR()` cross-check, used to resolve an EIP-3009 token's EIP-712
+ * domain from chain when the request does not carry `extra.name`/`extra.version`
+ * (#480 item 2). Resolution order: eip712Domain() (validated as ONE unit) first,
+ * name()+version() fallback with a DOMAIN_SEPARATOR() cross-check when available.
  */
 export const TOKEN_DOMAIN_ABI = [
   "function eip712Domain() view returns (bytes1 fields, string name, string version, uint256 chainId, address verifyingContract, bytes32 salt, uint256[] extensions)",
   "function name() view returns (string)",
   "function version() view returns (string)",
+  "function DOMAIN_SEPARATOR() view returns (bytes32)",
 ] as const;
 
 /** EIP-1271 magic value returned by `isValidSignature` for a valid signature. */
@@ -206,24 +211,46 @@ export function computeSettlementId(
 }
 
 /**
- * Parse X402_MIN_AMOUNTS ("<assetAddress>:<integer base units>,…") into a lower-cased
- * asset → minimum map (#480 item 5). Returns null when ANY entry is malformed (bad
- * address or non-integer amount) — the caller fails closed on null. Empty/unset → empty
- * map (no minimum, current behavior).
+ * Parse X402_MIN_AMOUNTS ("<assetAddress>:<integer base units>,…") into a canonical
+ * lower-cased asset → minimum map (#480 item 5). Returns null when ANY entry is
+ * malformed — the caller fails closed on null. Empty/unset → empty map (no minimum).
+ *
+ * Strict rules (round-2 review): addresses must be `0x` + 40 hex (ICAP / unprefixed
+ * forms rejected) and are canonicalized with `ethers.getAddress`; duplicate assets
+ * (after canonicalization) are rejected; values above 2^256-1 are rejected; a
+ * non-empty raw value that yields zero entries (e.g. ",") is rejected. A single
+ * trailing comma after valid entries stays accepted.
  */
 export function parseMinAmounts(raw: string | undefined): Map<string, bigint> | null {
   const out = new Map<string, bigint>();
   if (!raw) return out;
-  for (const entry of raw.split(",")) {
-    const trimmed = entry.trim();
-    if (trimmed.length === 0) continue;
+  const entries = raw.split(",");
+  let parsed = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const trimmed = entries[i].trim();
+    if (trimmed.length === 0) {
+      // Only a single trailing comma after at least one valid entry is tolerated.
+      if (i === entries.length - 1 && parsed > 0) continue;
+      return null;
+    }
     const sep = trimmed.lastIndexOf(":");
     if (sep <= 0 || sep === trimmed.length - 1) return null;
     const addr = trimmed.slice(0, sep).trim();
     const amountStr = trimmed.slice(sep + 1).trim();
-    if (!ethers.isAddress(addr) || !/^\d+$/.test(amountStr)) return null;
-    out.set(addr.toLowerCase(), BigInt(amountStr));
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addr) || !/^\d+$/.test(amountStr)) return null;
+    let canonical: string;
+    try {
+      canonical = ethers.getAddress(addr).toLowerCase();
+    } catch {
+      return null; // invalid EIP-55 checksum
+    }
+    if (out.has(canonical)) return null; // duplicate asset after canonicalization
+    const amount = BigInt(amountStr);
+    if (amount > 2n ** 256n - 1n) return null;
+    out.set(canonical, amount);
+    parsed++;
   }
+  if (parsed === 0) return null; // non-empty raw value yielding zero entries (e.g. ",")
   return out;
 }
 

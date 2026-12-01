@@ -104,6 +104,12 @@ node". The optional HMAC guard (§4) may pre-empt `/settle` with 402/400/403.
 `keccak256(abi.encode(from, payTo, asset, amount, effectiveNonce))` — the same
 value the `X402Facilitator` contract computes and returns, derived off-chain
 from the normalized payment (effective nonce per §2; no extra RPC on settle).
+Before reporting success, `/settle` also requires the mined receipt (status 1)
+to contain an `X402PaymentSettled(from, to, asset, amount, fee, nonce)` event
+**emitted by the facilitator contract** whose
+`from`/`to`/`asset`/`amount`/`nonce` match the normalized payment (`to` = payTo,
+`nonce` = effectiveNonce); otherwise it fails with
+`settlement tx <hash> mined but no matching X402PaymentSettled event`.
 
 ---
 
@@ -121,21 +127,38 @@ module reads the following OPTIONAL fields from `extra`:
 | `name`       | string                     | chain-resolved (see below)                                    | EIP-712 token domain name (eip-3009)    |
 | `version`    | string                     | chain-resolved (see below)                                    | EIP-712 token domain version (eip-3009) |
 
-### EIP-3009 token domain resolution (eip-3009 scheme only)
+### EIP-3009 token domain resolution (eip-3009 scheme only, /verify ONLY)
 
-An explicit `extra.name` / `extra.version` always wins. When either is absent,
-the node resolves the domain **from chain** (never silently defaults to
-`"USDC"`/`"2"` — wrong e.g. for OP Mainnet USDC, whose domain is
-`"USD Coin"`/`"2"`):
+An explicit **non-empty** `extra.name` / `extra.version` always wins (`""`
+counts as absent). For each field the request omits, the node resolves it **from
+chain** (never silently defaults to `"USDC"`/`"2"` — wrong e.g. for OP Mainnet
+USDC, whose domain is `"USD Coin"`/`"2"`), reading **only the missing
+field(s)**:
 
-1. ERC-5267 `eip712Domain()` on the token → use its `name`/`version`;
-2. else `name()` + `version()` view calls;
-3. else verify/settle fail with
+1. ERC-5267 `eip712Domain()` on the token, used as **one unit** (never mixed
+   with `name()`/`version()`). The `fields` bitmap is decoded (bit0 name, bit1
+   version, bit2 chainId, bit3 verifyingContract, bit4 salt) and the result is
+   REJECTED with `unsupported EIP-712 domain for <asset>: …` if the salt bit is
+   set, extensions are non-empty, the version bit is unset (EIP-3009 domains
+   here must be name+version+chainId+verifyingContract), the
+   chainId/verifyingContract bits are unset, chainId ≠ this node's chain, or
+   verifyingContract ≠ the asset (case-insensitive). A declared field is used
+   as-is, but name/version must still be non-empty and ≤ 128 chars.
+   `eip712Domain()` reverting/not implemented falls back to step 2; a successful
+   call that fails these checks is a REJECT, not a fallback.
+2. Legacy path: `name()`/`version()` for the missing fields only. The candidate
+   domain `{name, version, chainId, asset}` is cross-checked against the token's
+   `DOMAIN_SEPARATOR()` when it exposes one — mismatch → reject; not available →
+   accept.
+3. else verify fails with
    `cannot resolve EIP-712 domain for <asset>: supply extra.name/extra.version`.
 
-Successful resolutions are cached per lower-cased asset for the process lifetime
-(bounded at 256 entries, oldest evicted); failures are never cached. Resolution
-happens only in the verify path — settle needs no domain and adds no RPC.
+Successful resolutions are cached per lower-cased asset (chain-derived values
+only; explicit request fields are never cached) for a **1-hour TTL**, bounded at
+256 entries (oldest evicted; concurrent lookups for one asset share a single
+in-flight RPC round); failures are never cached. Resolution happens **only in
+the verify path** — settle does not read the token domain and adds no RPC for
+it.
 
 `permit2` is rejected by the **shared scheme guard**
 (`rejectUnsupportedScheme`), which both `/verify` and `/settle` funnel through
@@ -255,14 +278,21 @@ X402_AUTH_SECRET=<32-byte random>
 X402_AUTH_TTL_MS=300000
 # Optional per-asset MINIMUM settle amounts: "<assetAddress>:<integer base units>,…".
 # Unset/empty → no minimum. A malformed entry fails the x402 module CLOSED at startup.
+# Addresses must be 0x + 40 hex (canonicalized, duplicates rejected); values ≤ 2^256-1;
+# a non-empty value yielding zero entries (e.g. ",") is malformed. One trailing comma OK.
 X402_MIN_AMOUNTS=0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85:100000
 ```
 
 With `X402_MIN_AMOUNTS` set, `/verify` and `/settle` both reject (identically,
 in `normalize`) any payment whose `amount` is below the configured minimum for
 its asset (address compare case-insensitive):
-`amount <amount> below minimum <min> for asset <asset>`. Configured minima are
-advertised in `/supported` `extra.minAmounts` as
+`amount <amount> below minimum <min> for asset <asset>`. Parsing is strict: keys
+must be `0x` + 40 hex addresses (ICAP / unprefixed rejected) and are
+canonicalized via `getAddress().toLowerCase()`; duplicate assets after
+canonicalization, values above 2^256-1, and a non-empty raw value that yields
+zero entries (e.g. `","`) are all malformed → the module fails closed at
+bootstrap. A single trailing comma after valid entries is accepted. Configured
+minima are advertised in `/supported` `extra.minAmounts` as
 `{ "<lowercased asset>": "<min>" }`.
 
 | Default asset | Token | Sepolia address                              | Scheme   |
