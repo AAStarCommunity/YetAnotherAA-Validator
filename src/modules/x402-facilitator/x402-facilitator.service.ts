@@ -42,11 +42,33 @@ export interface NormalizedPayment {
   nonce: string; // raw authorization nonce (direct path nonce, eip-3009 salt fallback)
   salt: string; // eip-3009 preimage; on-chain nonce = keccak256(to, maxFee, salt)
   signature: string;
-  // EIP-3009 domain name/version. OPTIONAL: an explicit paymentRequirements.extra
-  // name/version wins; when absent the async verify path resolves them from chain
-  // (ERC-5267 eip712Domain() → name()/version()) — never silently defaults (#480 item 2).
+  // EIP-3009 domain name/version. OPTIONAL: an explicit non-empty paymentRequirements
+  // extra.name/extra.version wins per field; when either is absent the async verify
+  // path resolves the whole token domain from chain (one cached lookup per asset) —
+  // never silently defaults (#480 item 2).
   tokenName?: string;
   tokenVersion?: string;
+}
+
+/**
+ * Chain-resolved EIP-712 token-domain entry for one asset (#480 item 2), cached per
+ * lower-cased asset. `separator` is the domain hash every request's candidate domain
+ * must reproduce when known: computed from the ERC-5267 result, or the token's own
+ * `DOMAIN_SEPARATOR()` on the legacy path when it returned a 32-byte hex.
+ */
+interface TokenDomainEntry {
+  name?: string;
+  version?: string;
+  separator?: string;
+  expiresAt: number;
+}
+
+/** Short reason from an ethers error: its `code` when present, else a trimmed message. */
+function shortError(e: unknown): string {
+  const code = (e as { code?: unknown })?.code;
+  if (typeof code === "string" && code.length > 0) return code;
+  const msg = e instanceof Error ? e.message : String(e);
+  return msg.length > 80 ? msg.slice(0, 80) + "..." : msg;
 }
 
 /**
@@ -98,22 +120,19 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
   private provider: ethers.JsonRpcProvider | null = null;
 
   /**
-   * Cache of chain-resolved EIP-3009 token domain fields, keyed by lower-cased asset
-   * (#480 item 2). Entries hold ONLY chain-derived values (explicit request fields
-   * are applied on top per verify call, never written here) and expire after
-   * TOKEN_DOMAIN_CACHE_TTL_MS (1h, using the injected `now` seam). Bounded at
-   * MAX_TOKEN_DOMAIN_CACHE entries — enforced at insert time (after the await too,
-   * so concurrent inserts cannot exceed it) by evicting the oldest. Only SUCCESSES
-   * are cached — a failure must be retryable (transient RPC error ≠ permanent absence).
+   * Cache of chain-resolved EIP-712 token domains, keyed by lower-cased asset
+   * (#480 item 2). One REQUEST-INDEPENDENT chain lookup per asset produces the
+   * whole entry (never merged field-by-field); it expires after
+   * TOKEN_DOMAIN_CACHE_TTL_MS (1h, using the injected `now` seam) and is replaced
+   * wholesale on refresh. Bounded at MAX_TOKEN_DOMAIN_CACHE entries — enforced at
+   * insert by evicting the oldest. Only SUCCESSES are cached — a failure must be
+   * retryable (transient RPC error ≠ permanent absence).
    */
-  private readonly tokenDomainCache = new Map<
-    string,
-    { name?: string; version?: string; expiresAt: number }
-  >();
+  private readonly tokenDomainCache = new Map<string, TokenDomainEntry>();
   /** Coalesces concurrent chain lookups for the same asset into one RPC round. */
   private readonly tokenDomainInFlight = new Map<
     string,
-    Promise<{ ok: true; name?: string; version?: string } | { ok: false; reason: string }>
+    Promise<{ ok: true; entry: TokenDomainEntry } | { ok: false; reason: string }>
   >();
   private static readonly MAX_TOKEN_DOMAIN_CACHE = 256;
   private static readonly TOKEN_DOMAIN_CACHE_TTL_MS = 60 * 60 * 1000;
@@ -430,26 +449,22 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       return { ok: false, reason: "Payment not yet valid (validAfter)" };
     }
     if (nowSec >= p.validBefore) return { ok: false, reason: "Payment expired (validBefore)" };
-    // Chain-correct token domain (#480 item 2): an explicit non-empty extra.name/
-    // extra.version wins; for each MISSING field the domain is resolved from chain
-    // (cached per asset) — never silently defaulted to "USDC"/"2" (wrong e.g. for
-    // OP Mainnet USDC "USD Coin"). Only the missing fields are fetched from chain.
+    // Chain-correct token domain (#480 item 2): an explicit non-empty extra.name /
+    // extra.version wins per field; any still-missing field comes from ONE
+    // request-independent chain lookup per asset (cached, coalesced) — never
+    // silently defaulted to "USDC"/"2" (wrong e.g. for OP Mainnet USDC "USD Coin").
     let tokenName = p.tokenName;
     let tokenVersion = p.tokenVersion;
-    const needName = tokenName === undefined;
-    const needVersion = tokenVersion === undefined;
-    if (needName || needVersion) {
-      const resolved = await this.resolveTokenDomain(
-        p.asset,
-        needName,
-        needVersion,
-        p.tokenName,
-        p.tokenVersion
-      );
+    let entry: TokenDomainEntry | undefined;
+    if (tokenName === undefined || tokenVersion === undefined) {
+      const resolved = await this.resolveTokenDomain(p.asset);
       if (!resolved.ok) return { ok: false, reason: resolved.reason };
-      if (needName) tokenName = resolved.name;
-      if (needVersion) tokenVersion = resolved.version;
+      entry = resolved.entry;
+      tokenName = tokenName ?? entry.name;
+      tokenVersion = tokenVersion ?? entry.version;
     }
+    // Both fields explicit: no chain read and no cache read, so the verdict never
+    // depends on cache state; the token re-verifies the signature on-chain at settle.
     if (tokenName === undefined || tokenVersion === undefined) {
       return {
         ok: false,
@@ -457,6 +472,14 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       };
     }
     const domain = getEip3009TokenDomain(tokenName, tokenVersion, this.chainId, p.asset);
+    // When the chain told us the domain hash, EVERY request's candidate domain must
+    // reproduce it (cold, warm, or shared) — catches a wrong explicit name/version.
+    if (entry?.separator !== undefined) {
+      const candidate = ethers.TypedDataEncoder.hashDomain(domain);
+      if (candidate.toLowerCase() !== entry.separator.toLowerCase()) {
+        return { ok: false, reason: `EIP-712 domain mismatch for ${p.asset}` };
+      }
+    }
     const value = {
       from: p.from,
       to: this.facilitatorContract,
@@ -469,236 +492,185 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
   }
 
   /**
-   * Resolve the EIP-3009 token's EIP-712 domain fields from chain for the fields the
-   * request did NOT supply (#480 item 2). `needName`/`needVersion` select which fields
-   * are missing — only those are fetched from chain. `suppliedName`/`suppliedVersion`
-   * (the explicit request values) are used only to build the DOMAIN_SEPARATOR candidate
-   * in the legacy path; they are never cached.
-   *
-   * Order: ERC-5267 `eip712Domain()` first, validated as ONE unit (never mixed with
-   * name()/version()); on revert fall back to `name()`/`version()` for the missing
-   * fields only, cross-checked against `DOMAIN_SEPARATOR()` when the token exposes it.
-   * A successful eip712Domain() that fails validation is a REJECT, not a fallback.
+   * Resolve the EIP-712 token domain for `asset` (#480 item 2): a fresh cache entry
+   * when present, otherwise ONE chain lookup. Concurrent requests for the same
+   * asset await the same in-flight promise — a failure reaches every current waiter
+   * and is NOT cached, so a later request retries. The map entry is deleted when the
+   * promise settles (finally attached once, by the creator).
    */
   private async resolveTokenDomain(
-    asset: string,
-    needName: boolean,
-    needVersion: boolean,
-    suppliedName?: string,
-    suppliedVersion?: string
-  ): Promise<{ ok: true; name?: string; version?: string } | { ok: false; reason: string }> {
+    asset: string
+  ): Promise<{ ok: true; entry: TokenDomainEntry } | { ok: false; reason: string }> {
     const key = asset.toLowerCase();
-    const hit = this.readTokenDomainCache(key, needName, needVersion);
-    if (hit) return hit;
-
+    const hit = this.peekTokenDomainCache(key);
+    if (hit) return { ok: true, entry: hit };
     let pending = this.tokenDomainInFlight.get(key);
     if (!pending) {
-      pending = this.fetchTokenDomain(asset, needName, needVersion, suppliedName, suppliedVersion);
+      pending = this.fetchTokenDomain(asset);
       this.tokenDomainInFlight.set(key, pending);
       try {
         const r = await pending;
-        if (r.ok) this.mergeTokenDomainCache(key, r);
+        if (r.ok) this.insertTokenDomainCache(key, r.entry);
         return r;
       } finally {
         this.tokenDomainInFlight.delete(key);
       }
     }
-    // Concurrent lookup for the same asset: share the in-flight RPC round.
-    const shared = await pending;
-    const sharedName = shared.ok ? shared.name : undefined;
-    const sharedVersion = shared.ok ? shared.version : undefined;
-    if (shared.ok) {
-      this.mergeTokenDomainCache(key, shared);
-      const hit2 = this.readTokenDomainCache(key, needName, needVersion);
-      if (hit2) return hit2;
-    }
-    // The shared round did not cover (or failed for) the fields we need — resolve just
-    // those now (failures are never cached, so this is a retry, not a replay).
-    const r = await this.fetchTokenDomain(
-      asset,
-      needName && sharedName === undefined,
-      needVersion && sharedVersion === undefined,
-      suppliedName,
-      suppliedVersion
-    );
-    if (r.ok) this.mergeTokenDomainCache(key, r);
-    return r;
+    return pending;
   }
 
-  /** Fresh (unexpired) cache entry satisfying the needed fields, or undefined. */
-  private readTokenDomainCache(
-    key: string,
-    needName: boolean,
-    needVersion: boolean
-  ): { ok: true; name?: string; version?: string } | undefined {
+  /** Fresh (unexpired) cache entry, or undefined (expired entries are dropped). */
+  private peekTokenDomainCache(key: string): TokenDomainEntry | undefined {
     const entry = this.tokenDomainCache.get(key);
     if (!entry) return undefined;
     if (entry.expiresAt <= this.now()) {
       this.tokenDomainCache.delete(key);
       return undefined;
     }
-    if (needName && entry.name === undefined) return undefined;
-    if (needVersion && entry.version === undefined) return undefined;
-    return {
-      ok: true,
-      ...(needName ? { name: entry.name } : {}),
-      ...(needVersion ? { version: entry.version } : {}),
-    };
+    return entry;
   }
 
-  /** Insert/merge a chain-derived result; enforce the MAX bound at insert time. */
-  private mergeTokenDomainCache(key: string, r: { name?: string; version?: string }): void {
-    const prev = this.tokenDomainCache.get(key);
-    const entry = {
-      name: r.name ?? prev?.name,
-      version: r.version ?? prev?.version,
-      expiresAt: this.now() + X402FacilitatorService.TOKEN_DOMAIN_CACHE_TTL_MS,
-    };
-    if (!this.tokenDomainCache.has(key)) {
-      while (this.tokenDomainCache.size >= X402FacilitatorService.MAX_TOKEN_DOMAIN_CACHE) {
-        const oldest = this.tokenDomainCache.keys().next().value;
-        if (oldest === undefined) break;
-        this.tokenDomainCache.delete(oldest);
-      }
+  /** Insert/replace wholesale; enforce the MAX bound at insert (evict oldest). */
+  private insertTokenDomainCache(key: string, entry: TokenDomainEntry): void {
+    this.tokenDomainCache.delete(key);
+    while (this.tokenDomainCache.size >= X402FacilitatorService.MAX_TOKEN_DOMAIN_CACHE) {
+      const oldest = this.tokenDomainCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.tokenDomainCache.delete(oldest);
     }
     this.tokenDomainCache.set(key, entry);
   }
 
   /**
-   * Validate an ERC-5267 `eip712Domain()` result as ONE unit (#480 review A.3):
-   * the `fields` bitmap is decoded (bit0 name, bit1 version, bit2 chainId,
-   * bit3 verifyingContract, bit4 salt) and anything outside the EIP-3009 shape this
-   * facilitator settles with is a REJECT (never a fallback to name()/version()).
-   * A declared field is used as-is, but name/version must still be non-empty and
-   * ≤ 128 chars for us.
+   * ONE request-independent chain lookup producing the whole cache entry for
+   * `asset` (#480 item 2). ERC-5267 `eip712Domain()` is tried first and validated
+   * as ONE unit with `fields === 0x0f` EXACTLY (any other bitmap — incl. salt or
+   * reserved bits like 0x2f — is a reject, never a fallback). A revert
+   * (ethers code CALL_EXCEPTION = "method not supported") falls back to
+   * `name()`/`version()`/`DOMAIN_SEPARATOR()` read in parallel, where a reverted
+   * field is simply ABSENT from the entry. ANY other error on ANY read (timeout,
+   * NETWORK_ERROR, BAD_DATA, …) fails the whole lookup — nothing is cached.
    */
-  private validateEip5267Domain(
-    asset: string,
-    raw: unknown
-  ): { ok: true; name: string; version: string } | { ok: false; reason: string } {
-    const reject = (why: string) => ({
-      ok: false as const,
-      reason: `unsupported EIP-712 domain for ${asset}: ${why}`,
-    });
-    const d = raw as {
-      fields: unknown;
-      name: unknown;
-      version: unknown;
-      chainId: unknown;
-      verifyingContract: unknown;
-      extensions: unknown;
-    };
-    const fields = Number(d.fields) & 0xff;
-    const has = (bit: number) => (fields & bit) !== 0;
-    if (has(0x10)) return reject("salt field is set");
-    const extensions = Array.isArray(d.extensions) ? d.extensions : [];
-    if (extensions.length > 0) return reject("extensions are present");
-    // EIP-3009 domains here must be name+version+chainId+verifyingContract.
-    if (!has(0x01)) return reject("name field is not declared");
-    if (!has(0x02)) return reject("version field is not declared");
-    if (!has(0x04)) return reject("chainId field is not declared");
-    if (!has(0x08)) return reject("verifyingContract field is not declared");
-    if (Number(d.chainId) !== this.chainId)
-      return reject(`chainId ${d.chainId} != this node's chainId ${this.chainId}`);
-    if (String(d.verifyingContract).toLowerCase() !== asset.toLowerCase())
-      return reject(`verifyingContract ${d.verifyingContract} != asset ${asset}`);
-    if (typeof d.name !== "string" || d.name.length === 0) return reject("empty name");
-    if (typeof d.version !== "string" || d.version.length === 0) return reject("empty version");
-    if (
-      d.name.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH ||
-      d.version.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH
-    )
-      return reject("name/version longer than 128 characters");
-    return { ok: true, name: d.name, version: d.version };
-  }
-
-  /** One chain-resolution round for the (subset of) fields still missing. */
   private async fetchTokenDomain(
-    asset: string,
-    needName: boolean,
-    needVersion: boolean,
-    suppliedName?: string,
-    suppliedVersion?: string
-  ): Promise<{ ok: true; name?: string; version?: string } | { ok: false; reason: string }> {
-    const fail = `cannot resolve EIP-712 domain for ${asset}: supply extra.name/extra.version`;
-    if (!this.provider) return { ok: false, reason: fail };
+    asset: string
+  ): Promise<{ ok: true; entry: TokenDomainEntry } | { ok: false; reason: string }> {
+    const fail = (reason: string): { ok: false; reason: string } => ({
+      ok: false,
+      reason: `cannot resolve EIP-712 domain for ${asset}: ${reason}`,
+    });
+    if (!this.provider) return fail("no RPC provider");
     const token = new ethers.Contract(asset, TOKEN_DOMAIN_ABI, this.provider);
+    const expiresAt = this.now() + X402FacilitatorService.TOKEN_DOMAIN_CACHE_TTL_MS;
 
     // --- ERC-5267 path: eip712Domain() as ONE unit (never mixed with name()/version()).
     let raw: unknown;
     try {
       raw = await token.eip712Domain();
-    } catch {
-      raw = undefined; // reverting / not implemented → legacy path below
+    } catch (e) {
+      if ((e as { code?: string })?.code !== "CALL_EXCEPTION") return fail(shortError(e));
+      raw = undefined; // reverted / not implemented → legacy path below
     }
     if (raw !== undefined) {
-      return this.validateEip5267Domain(asset, raw);
+      // Decoded-field access is wrapped: ethers may defer decoding errors to it.
+      try {
+        const d = raw as {
+          fields: unknown;
+          name: unknown;
+          version: unknown;
+          chainId: unknown;
+          verifyingContract: unknown;
+          extensions: unknown;
+        };
+        const fields = Number(d.fields) & 0xff;
+        if (fields !== 0x0f)
+          return fail(`unsupported EIP-712 domain fields 0x${fields.toString(16)} (expected 0x0f)`);
+        const extensions = Array.isArray(d.extensions) ? d.extensions : [];
+        if (extensions.length > 0) return fail("unsupported EIP-712 domain: extensions present");
+        if (Number(d.chainId) !== this.chainId)
+          return fail(
+            `unsupported EIP-712 domain chainId ${d.chainId} != this node's chainId ${this.chainId}`
+          );
+        if (String(d.verifyingContract).toLowerCase() !== asset.toLowerCase())
+          return fail(
+            `unsupported EIP-712 domain verifyingContract ${d.verifyingContract} != asset ${asset}`
+          );
+        if (typeof d.name !== "string" || d.name.length === 0)
+          return fail("unsupported EIP-712 domain: empty name");
+        if (typeof d.version !== "string" || d.version.length === 0)
+          return fail("unsupported EIP-712 domain: empty version");
+        if (
+          d.name.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH ||
+          d.version.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH
+        )
+          return fail("unsupported EIP-712 domain: name/version longer than 128 characters");
+        return {
+          ok: true,
+          entry: {
+            name: d.name,
+            version: d.version,
+            separator: ethers.TypedDataEncoder.hashDomain({
+              name: d.name,
+              version: d.version,
+              chainId: this.chainId,
+              verifyingContract: asset,
+            }),
+            expiresAt,
+          },
+        };
+      } catch (e) {
+        return fail(shortError(e));
+      }
     }
 
-    // --- Legacy path: name()/version() for the MISSING fields only.
+    // --- Legacy path: eip712Domain() reverted → read all three in parallel.
+    const [nameR, versionR, sepR] = await Promise.allSettled([
+      token.name() as Promise<unknown>,
+      token.version() as Promise<unknown>,
+      token.DOMAIN_SEPARATOR() as Promise<unknown>,
+    ]);
+    for (const r of [nameR, versionR, sepR]) {
+      if (r.status === "rejected" && (r.reason as { code?: string })?.code !== "CALL_EXCEPTION")
+        return fail(shortError(r.reason));
+    }
     let name: string | undefined;
     let version: string | undefined;
-    try {
-      const reads: Promise<void>[] = [];
-      if (needName)
-        reads.push(
-          token.name().then((n: unknown) => {
-            name = n as string;
-          })
-        );
-      if (needVersion)
-        reads.push(
-          token.version().then((v: unknown) => {
-            version = v as string;
-          })
-        );
-      await Promise.all(reads);
-    } catch {
-      return { ok: false, reason: fail };
-    }
-    for (const [label, v] of [
-      ["name", name],
-      ["version", version],
+    for (const [label, r] of [
+      ["name", nameR],
+      ["version", versionR],
     ] as const) {
-      if (v !== undefined) {
-        if (typeof v !== "string" || v.length === 0)
-          return {
-            ok: false,
-            reason: `cannot resolve EIP-712 domain for ${asset}: empty ${label}`,
-          };
-        if (v.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH)
-          return {
-            ok: false,
-            reason: `cannot resolve EIP-712 domain for ${asset}: ${label} longer than 128 characters`,
-          };
-      }
+      if (r.status !== "fulfilled") continue; // reverted → field absent from the entry
+      const v = r.value;
+      if (typeof v !== "string" || v.length === 0) return fail(`empty ${label}`);
+      if (v.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH)
+        return fail(`${label} longer than 128 characters`);
+      if (label === "name") name = v;
+      else version = v;
     }
-    // Cross-check the candidate domain against the token's DOMAIN_SEPARATOR() when it
-    // exposes one; mismatch → reject. Not available (reverts) → accept the candidate.
-    const candidate: ethers.TypedDataDomain = {
-      name: (name ?? suppliedName) as string,
-      version: (version ?? suppliedVersion) as string,
-      chainId: this.chainId,
-      verifyingContract: asset,
-    };
-    try {
-      const sep: string = await token.DOMAIN_SEPARATOR();
-      if (typeof sep === "string" && /^0x[0-9a-fA-F]{64}$/.test(sep)) {
-        const expected = ethers.TypedDataEncoder.hashDomain(candidate);
-        if (sep.toLowerCase() !== expected.toLowerCase()) {
-          return {
-            ok: false,
-            reason: `cannot resolve EIP-712 domain for ${asset}: DOMAIN_SEPARATOR mismatch (token ${sep}, candidate ${expected})`,
-          };
-        }
-      }
-    } catch {
-      // DOMAIN_SEPARATOR() not available → accept the candidate
+    let separator: string | undefined;
+    if (sepR.status === "fulfilled") {
+      const sep = sepR.value;
+      if (typeof sep === "string" && /^0x[0-9a-fA-F]{64}$/.test(sep)) separator = sep;
+    }
+    // Cross-check the resolved domain against DOMAIN_SEPARATOR() when all three are
+    // known — mismatch fails the whole lookup.
+    if (name !== undefined && version !== undefined && separator !== undefined) {
+      const expected = ethers.TypedDataEncoder.hashDomain({
+        name,
+        version,
+        chainId: this.chainId,
+        verifyingContract: asset,
+      });
+      if (expected.toLowerCase() !== separator.toLowerCase())
+        return fail("DOMAIN_SEPARATOR mismatch");
     }
     return {
       ok: true,
-      ...(name !== undefined ? { name } : {}),
-      ...(version !== undefined ? { version } : {}),
+      entry: {
+        ...(name !== undefined ? { name } : {}),
+        ...(version !== undefined ? { version } : {}),
+        ...(separator !== undefined ? { separator } : {}),
+        expiresAt,
+      },
     };
   }
 

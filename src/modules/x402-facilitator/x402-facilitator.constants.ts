@@ -79,8 +79,9 @@ export const ERC1271_ABI = [
  * ERC-5267 `eip712Domain()` plus the ERC-20 `name()`/`version()` metadata reads and the
  * OZ-style `DOMAIN_SEPARATOR()` cross-check, used to resolve an EIP-3009 token's EIP-712
  * domain from chain when the request does not carry `extra.name`/`extra.version`
- * (#480 item 2). Resolution order: eip712Domain() (validated as ONE unit) first,
- * name()+version() fallback with a DOMAIN_SEPARATOR() cross-check when available.
+ * (#480 item 2). One request-independent lookup per asset: eip712Domain() first,
+ * validated as ONE unit with fields === 0x0f exactly; on revert (CALL_EXCEPTION),
+ * name()/version()/DOMAIN_SEPARATOR() in parallel, a reverted field being absent.
  */
 export const TOKEN_DOMAIN_ABI = [
   "function eip712Domain() view returns (bytes1 fields, string name, string version, uint256 chainId, address verifyingContract, bytes32 salt, uint256[] extensions)",

@@ -399,7 +399,7 @@ describe("X402FacilitatorService", () => {
     });
   });
 
-  // ---- #480 item 2: chain-correct EIP-3009 token domain (no more "USDC" default) ----
+  // ---- #480 item 2: chain-correct EIP-3009 token domain (one lookup per asset) ----
   describe("chain-resolved EIP-3009 token domain (#480 item 2)", () => {
     const OP_CHAIN_ID = 10;
     // OP Mainnet USDC — its EIP-712 domain is name "USD Coin", version "2" (NOT "USDC").
@@ -425,56 +425,83 @@ describe("X402FacilitatorService", () => {
       extensions?: number[]; // default []
     }
 
+    interface MockError {
+      code: string; // ethers-like error code, e.g. "CALL_EXCEPTION", "TIMEOUT", "BAD_DATA"
+      message?: string;
+    }
+
+    type MockValue = string | "revert" | MockError;
+
     interface MockBehavior {
-      eip712Domain?: MockEip5267 | "revert";
-      name?: string | "revert";
-      version?: string | "revert";
-      domainSeparator?: string | "revert";
+      eip712Domain?: MockEip5267 | "revert" | MockError;
+      name?: MockValue;
+      version?: MockValue;
+      domainSeparator?: MockValue;
+    }
+
+    function throwCoded(code: string, message = "execution reverted"): never {
+      throw Object.assign(new Error(message), { code });
+    }
+
+    /** Resolve a mock behavior entry into either a thrown coded error or a value. */
+    function behaviorError(v: MockValue | MockEip5267 | undefined): MockError | undefined {
+      if (v === "revert") return { code: "CALL_EXCEPTION" };
+      if (typeof v === "object" && v !== null && "code" in v) return v as MockError;
+      return undefined;
     }
 
     /** Minimal fake provider — ethers v6 view calls go through runner.call(tx); no network. */
     function mockTokenProvider(behavior: MockBehavior) {
       const calls: string[] = [];
+      const handle = (v: MockValue | MockEip5267 | undefined, encode: () => string): string => {
+        const err = behaviorError(v);
+        if (err) throwCoded(err.code, err.message);
+        return encode();
+      };
       return {
         calls,
         call: async (tx: { data: string }) => {
           const data = tx.data;
           calls.push(data.slice(0, 10));
           if (data.startsWith(sel("eip712Domain()"))) {
-            if (!behavior.eip712Domain || behavior.eip712Domain === "revert")
-              throw new Error("execution reverted");
-            const e = behavior.eip712Domain;
-            return coder.encode(
-              ["bytes1", "string", "string", "uint256", "address", "bytes32", "uint256[]"],
-              [
-                e.fields ?? "0x0f",
-                e.name,
-                e.version,
-                e.chainId ?? OP_CHAIN_ID,
-                e.verifyingContract ?? USDC_OP,
-                e.salt ?? ethers.ZeroHash,
-                e.extensions ?? [],
-              ]
-            );
+            if (behavior.eip712Domain === undefined || behavior.eip712Domain === "revert")
+              throwCoded("CALL_EXCEPTION");
+            return handle(behavior.eip712Domain, () => {
+              const e = behavior.eip712Domain as MockEip5267;
+              return coder.encode(
+                ["bytes1", "string", "string", "uint256", "address", "bytes32", "uint256[]"],
+                [
+                  e.fields ?? "0x0f",
+                  e.name,
+                  e.version,
+                  e.chainId ?? OP_CHAIN_ID,
+                  e.verifyingContract ?? USDC_OP,
+                  e.salt ?? ethers.ZeroHash,
+                  e.extensions ?? [],
+                ]
+              );
+            });
           }
           if (data.startsWith(sel("name()"))) {
-            if (!behavior.name || behavior.name === "revert") throw new Error("execution reverted");
-            return coder.encode(["string"], [behavior.name]);
+            return handle(behavior.name, () => coder.encode(["string"], [behavior.name as string]));
           }
           if (data.startsWith(sel("version()"))) {
-            if (!behavior.version || behavior.version === "revert")
-              throw new Error("execution reverted");
-            return coder.encode(["string"], [behavior.version]);
+            return handle(behavior.version, () =>
+              coder.encode(["string"], [behavior.version as string])
+            );
           }
           if (data.startsWith(sel("DOMAIN_SEPARATOR()"))) {
-            if (!behavior.domainSeparator || behavior.domainSeparator === "revert")
-              throw new Error("execution reverted");
-            return coder.encode(["bytes32"], [behavior.domainSeparator]);
+            return handle(behavior.domainSeparator, () =>
+              coder.encode(["bytes32"], [behavior.domainSeparator as string])
+            );
           }
           throw new Error("unexpected call " + data.slice(0, 10));
         },
       };
     }
+
+    const count = (provider: { calls: string[] }, sig: string) =>
+      provider.calls.filter(c => c === sel(sig)).length;
 
     function makeOpService(provider: unknown, now?: () => number) {
       const svc = now
@@ -551,19 +578,17 @@ describe("X402FacilitatorService", () => {
       };
     }
 
+    async function verifyOp(svc: X402FacilitatorService, dto: unknown) {
+      const r = svc.normalize(dto as any);
+      if (!r.ok) throw new Error("normalize failed");
+      return svc.verifySignatureOffChain(r.payment);
+    }
+
     it("verifies a chain-10 USDC payment with extra.name/version absent (ERC-5267 happy path, fields 0x0f)", async () => {
       const wallet = ethers.Wallet.createRandom();
       const dto = await opEnvelope(wallet, "USD Coin", "2");
       const provider = mockTokenProvider({
-        // Full EIP-3009 domain unit: name|version|chainId|verifyingContract bits set,
-        // chainId/verifyingContract matching this node + the asset.
-        eip712Domain: {
-          fields: "0x0f",
-          name: "USD Coin",
-          version: "2",
-          chainId: OP_CHAIN_ID,
-          verifyingContract: USDC_OP,
-        },
+        eip712Domain: { fields: "0x0f", name: "USD Coin", version: "2" },
       });
       const svc = makeOpService(provider);
       const r = svc.normalize(dto as any);
@@ -573,22 +598,28 @@ describe("X402FacilitatorService", () => {
       const v = await svc.verifySignatureOffChain(r.payment);
       expect(v).toEqual({ ok: true, payer: wallet.address });
       expect(provider.calls[0]).toBe(sel("eip712Domain()"));
+      expect(count(provider, "name()")).toBe(0); // ERC-5267 unit is never mixed with legacy reads
     });
 
-    it('rejects the same signature when the domain is assumed to be name "USDC"', async () => {
+    it('rejects a request that claims domain name "USDC" while the token is "USD Coin" (cold cache, both fields explicit → no chain read)', async () => {
       const wallet = ethers.Wallet.createRandom();
       // Signed under "USD Coin"/"2" but the request claims "USDC"/"2" → wrong domain → reject.
       const dto = await opEnvelope(wallet, "USD Coin", "2", {
         extraName: "USDC",
         extraVersion: "2",
       });
-      const svc = makeOpService(
-        mockTokenProvider({ eip712Domain: { name: "USD Coin", version: "2" } })
-      );
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
+      const provider = mockTokenProvider({
+        eip712Domain: { fields: "0x0f", name: "USD Coin", version: "2" },
+      });
+      const svc = makeOpService(provider);
+      const v = await verifyOp(svc, dto);
       expect(v.ok).toBe(false);
+      // Both fields explicit → no token-domain chain read at all (the only provider
+      // traffic may be the ERC-1271 signature fallback).
+      expect(count(provider, "eip712Domain()")).toBe(0);
+      expect(count(provider, "name()")).toBe(0);
+      expect(count(provider, "version()")).toBe(0);
+      expect(count(provider, "DOMAIN_SEPARATOR()")).toBe(0);
     });
 
     it("explicit extra.name/extra.version wins over the chain read (no RPC needed)", async () => {
@@ -599,19 +630,14 @@ describe("X402FacilitatorService", () => {
       });
       const provider = mockTokenProvider({ eip712Domain: { name: "WRONG", version: "9" } });
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
+      const v = await verifyOp(svc, dto);
       expect(v).toEqual({ ok: true, payer: wallet.address });
       expect(provider.calls).toHaveLength(0);
     });
 
     it("empty-string extra.name counts as absent → resolved from chain", async () => {
       const wallet = ethers.Wallet.createRandom();
-      const dto = await opEnvelope(wallet, "USD Coin", "2", {
-        extraName: "",
-        extraVersion: "2",
-      });
+      const dto = await opEnvelope(wallet, "USD Coin", "2", { extraName: "", extraVersion: "2" });
       const provider = mockTokenProvider({
         eip712Domain: { fields: "0x0f", name: "USD Coin", version: "2" },
       });
@@ -625,26 +651,7 @@ describe("X402FacilitatorService", () => {
       expect(provider.calls[0]).toBe(sel("eip712Domain()"));
     });
 
-    it("only extra.version supplied → only name() read (version() NOT called)", async () => {
-      const wallet = ethers.Wallet.createRandom();
-      const dto = await opEnvelope(wallet, "USD Coin", "2", { extraVersion: "2" });
-      const provider = mockTokenProvider({
-        eip712Domain: "revert",
-        name: "USD Coin",
-        version: "2", // would answer, but must not be called
-      });
-      const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      expect(r.payment.tokenName).toBeUndefined();
-      expect(r.payment.tokenVersion).toBe("2");
-      const v = await svc.verifySignatureOffChain(r.payment);
-      expect(v).toEqual({ ok: true, payer: wallet.address });
-      expect(provider.calls).toContain(sel("name()"));
-      expect(provider.calls).not.toContain(sel("version()"));
-    });
-
-    it("falls back to name()/version() + DOMAIN_SEPARATOR match when eip712Domain() reverts (OP-USDC fixture)", async () => {
+    it("falls back to name()/version()/DOMAIN_SEPARATOR() when eip712Domain() reverts with CALL_EXCEPTION (OP-USDC fixture)", async () => {
       const wallet = ethers.Wallet.createRandom();
       const dto = await opEnvelope(wallet, "USD Coin", "2");
       // Models the real OP Mainnet USDC: no eip712Domain(), name "USD Coin",
@@ -656,13 +663,11 @@ describe("X402FacilitatorService", () => {
         domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
       });
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
+      const v = await verifyOp(svc, dto);
       expect(v).toEqual({ ok: true, payer: wallet.address });
-      expect(provider.calls).toContain(sel("name()"));
-      expect(provider.calls).toContain(sel("version()"));
-      expect(provider.calls).toContain(sel("DOMAIN_SEPARATOR()"));
+      expect(count(provider, "name()")).toBe(1);
+      expect(count(provider, "version()")).toBe(1);
+      expect(count(provider, "DOMAIN_SEPARATOR()")).toBe(1);
     });
 
     it("rejects a DOMAIN_SEPARATOR mismatch on the legacy path", async () => {
@@ -680,29 +685,128 @@ describe("X402FacilitatorService", () => {
         }),
       });
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
+      const v = await verifyOp(svc, dto);
       expect(v.ok).toBe(false);
       if (v.ok) return;
+      expect(v.reason).toMatch(/cannot resolve EIP-712 domain for /);
       expect(v.reason).toMatch(/DOMAIN_SEPARATOR mismatch/);
     });
 
-    it("rejects an ERC-5267 bitmap without the version bit", async () => {
+    it("rejects a warm-cache request with a WRONG explicit version on a token with DOMAIN_SEPARATOR (order-dependence regression)", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      // Legacy token with a DOMAIN_SEPARATOR; warm the cache with a correct payment.
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
+      });
+      const svc = makeOpService(provider);
+      const warm = await verifyOp(svc, await opEnvelope(wallet, "USD Coin", "2"));
+      expect(warm).toEqual({ ok: true, payer: wallet.address });
+      const callsAfterWarm = provider.calls.length;
+      // Now a request whose signature is valid under ("USD Coin","3") and claims
+      // version "3" explicitly (name taken from chain): the warm separator must
+      // reject it, exactly as a cold lookup would, with no further chain read.
+      const dto = await opEnvelope(wallet, "USD Coin", "3", { extraVersion: "3" });
+      const v = await verifyOp(svc, dto);
+      expect(v.ok).toBe(false);
+      if (v.ok) return;
+      expect(v.reason).toMatch(/EIP-712 domain mismatch for /);
+      expect(provider.calls.length).toBe(callsAfterWarm);
+    });
+
+    it("two concurrent requests (one supplying version, one supplying nothing) get the same verdict in one RPC round", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
+      });
+      const svc = makeOpService(provider);
+      const withVersion = await opEnvelope(wallet, "USD Coin", "2", { extraVersion: "2" });
+      const without = await opEnvelope(wallet, "USD Coin", "2");
+      const [v1, v2] = await Promise.all([verifyOp(svc, withVersion), verifyOp(svc, without)]);
+      expect(v1).toEqual({ ok: true, payer: wallet.address });
+      expect(v2).toEqual({ ok: true, payer: wallet.address });
+      // One coalesced lookup: each method called exactly once.
+      expect(count(provider, "eip712Domain()")).toBe(1);
+      expect(count(provider, "name()")).toBe(1);
+      expect(count(provider, "version()")).toBe(1);
+      expect(count(provider, "DOMAIN_SEPARATOR()")).toBe(1);
+    });
+
+    it("legacy token whose version() reverts + request supplies version + DS matches → ok", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const dto = await opEnvelope(wallet, "USD Coin", "2", { extraVersion: "2" });
+      const provider = mockTokenProvider({
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "revert", // CALL_EXCEPTION → version absent from the entry
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
+      });
+      const svc = makeOpService(provider);
+      const v = await verifyOp(svc, dto);
+      expect(v).toEqual({ ok: true, payer: wallet.address });
+      expect(count(provider, "version()")).toBe(1); // read once, reverted, simply absent
+    });
+
+    it("DOMAIN_SEPARATOR() failing with a non-revert error (TIMEOUT) fails verify and caches nothing", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const dto = await opEnvelope(wallet, "USD Coin", "2");
+      const behavior: MockBehavior = {
+        eip712Domain: "revert",
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: { code: "TIMEOUT", message: "request timed out" },
+      };
+      const provider = mockTokenProvider(behavior);
+      const svc = makeOpService(provider);
+      const v = await verifyOp(svc, dto);
+      expect(v.ok).toBe(false);
+      if (v.ok) return;
+      expect(v.reason).toMatch(/cannot resolve EIP-712 domain for /);
+      expect(v.reason).toMatch(/TIMEOUT/);
+      expect((svc as any).tokenDomainCache.size).toBe(0); // failure not cached
+      // A later request retries and succeeds once the token answers.
+      behavior.domainSeparator = USDC_OP_DOMAIN_SEPARATOR;
+      const v2 = await verifyOp(svc, dto);
+      expect(v2).toEqual({ ok: true, payer: wallet.address });
+    });
+
+    it("eip712Domain() failing with BAD_DATA fails verify with NO legacy fallback", async () => {
       const wallet = ethers.Wallet.createRandom();
       const dto = await opEnvelope(wallet, "USD Coin", "2");
       const provider = mockTokenProvider({
-        // name|chainId|verifyingContract declared, version bit (0x02) unset.
-        eip712Domain: { fields: "0x0d", name: "USD Coin", version: "2" },
+        eip712Domain: { code: "BAD_DATA", message: "invalid length for result data" },
+        name: "USD Coin", // would answer, but must not be called
+        version: "2",
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
       });
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
+      const v = await verifyOp(svc, dto);
       expect(v.ok).toBe(false);
       if (v.ok) return;
-      expect(v.reason).toMatch(/unsupported EIP-712 domain for /);
-      expect(v.reason).toMatch(/version/);
+      expect(v.reason).toMatch(/cannot resolve EIP-712 domain for /);
+      expect(v.reason).toMatch(/BAD_DATA/);
+      expect(count(provider, "name()")).toBe(0);
+      expect(count(provider, "version()")).toBe(0);
+      expect(count(provider, "DOMAIN_SEPARATOR()")).toBe(0);
+    });
+
+    it("rejects an ERC-5267 bitmap of 0x2f (reserved bit set — fields must be exactly 0x0f)", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const dto = await opEnvelope(wallet, "USD Coin", "2");
+      const provider = mockTokenProvider({
+        eip712Domain: { fields: "0x2f", name: "USD Coin", version: "2" },
+      });
+      const svc = makeOpService(provider);
+      const v = await verifyOp(svc, dto);
+      expect(v.ok).toBe(false);
+      if (v.ok) return;
+      expect(v.reason).toMatch(/0x2f/);
+      expect(v.reason).toMatch(/expected 0x0f/);
     });
 
     it("rejects an ERC-5267 chainId mismatch", async () => {
@@ -712,12 +816,9 @@ describe("X402FacilitatorService", () => {
         eip712Domain: { fields: "0x0f", name: "USD Coin", version: "2", chainId: 999 },
       });
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
+      const v = await verifyOp(svc, dto);
       expect(v.ok).toBe(false);
       if (v.ok) return;
-      expect(v.reason).toMatch(/unsupported EIP-712 domain for /);
       expect(v.reason).toMatch(/chainId 999 != this node's chainId 10/);
     });
 
@@ -733,37 +834,10 @@ describe("X402FacilitatorService", () => {
         },
       });
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
+      const v = await verifyOp(svc, dto);
       expect(v.ok).toBe(false);
       if (v.ok) return;
-      expect(v.reason).toMatch(/unsupported EIP-712 domain for /);
       expect(v.reason).toMatch(/verifyingContract/);
-    });
-
-    it("rejects an ERC-5267 salt bit (and does NOT fall back to name()/version())", async () => {
-      const wallet = ethers.Wallet.createRandom();
-      const dto = await opEnvelope(wallet, "USD Coin", "2");
-      const provider = mockTokenProvider({
-        eip712Domain: {
-          fields: "0x1f", // salt bit (0x10) set
-          name: "USD Coin",
-          version: "2",
-          salt: "0x" + "ab".repeat(32),
-        },
-        name: "USD Coin", // legacy path available but must not be used
-        version: "2",
-      });
-      const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
-      expect(v.ok).toBe(false);
-      if (v.ok) return;
-      expect(v.reason).toMatch(/unsupported EIP-712 domain for /);
-      expect(v.reason).toMatch(/salt/);
-      expect(provider.calls).not.toContain(sel("name()"));
     });
 
     it("rejects non-empty ERC-5267 extensions", async () => {
@@ -773,36 +847,27 @@ describe("X402FacilitatorService", () => {
         eip712Domain: { fields: "0x0f", name: "USD Coin", version: "2", extensions: [1] },
       });
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v = await svc.verifySignatureOffChain(r.payment);
+      const v = await verifyOp(svc, dto);
       expect(v.ok).toBe(false);
       if (v.ok) return;
-      expect(v.reason).toMatch(/unsupported EIP-712 domain for /);
       expect(v.reason).toMatch(/extensions/);
     });
 
-    it("fails with a clear reason when neither read works, and does NOT cache the failure", async () => {
+    it("fails with the supply-extra reason when every legacy read reverts", async () => {
       const wallet = ethers.Wallet.createRandom();
       const dto = await opEnvelope(wallet, "USD Coin", "2");
-      const behavior: MockBehavior = {
+      const provider = mockTokenProvider({
         eip712Domain: "revert",
         name: "revert",
         version: "revert",
-      };
-      const provider = mockTokenProvider(behavior);
+        domainSeparator: "revert",
+      });
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const v1 = await svc.verifySignatureOffChain(r.payment);
-      expect(v1.ok).toBe(false);
-      if (v1.ok) return;
-      expect(v1.reason).toMatch(/cannot resolve EIP-712 domain for /);
-      expect(v1.reason).toMatch(/supply extra\.name\/extra\.version/);
-      // Failure must not be cached: once the token answers, the same payment verifies.
-      behavior.eip712Domain = { fields: "0x0f", name: "USD Coin", version: "2" };
-      const v2 = await svc.verifySignatureOffChain(r.payment);
-      expect(v2).toEqual({ ok: true, payer: wallet.address });
+      const v = await verifyOp(svc, dto);
+      expect(v.ok).toBe(false);
+      if (v.ok) return;
+      expect(v.reason).toMatch(/cannot resolve EIP-712 domain for /);
+      expect(v.reason).toMatch(/supply extra\.name\/extra\.version/);
     });
 
     it("caches a successful resolution per asset (no repeat RPC)", async () => {
@@ -813,12 +878,10 @@ describe("X402FacilitatorService", () => {
       };
       const provider = mockTokenProvider(behavior);
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      expect((await svc.verifySignatureOffChain(r.payment)).ok).toBe(true);
+      expect((await verifyOp(svc, dto)).ok).toBe(true);
       const callsAfterFirst = provider.calls.length;
       behavior.eip712Domain = "revert"; // a fresh chain read would now fail — cache must serve it
-      expect((await svc.verifySignatureOffChain(r.payment)).ok).toBe(true);
+      expect((await verifyOp(svc, dto)).ok).toBe(true);
       expect(provider.calls.length).toBe(callsAfterFirst);
     });
 
@@ -832,32 +895,36 @@ describe("X402FacilitatorService", () => {
       const provider = mockTokenProvider(behavior);
       let nowMs = NOW_MS;
       const svc = makeOpService(provider, () => nowMs);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      expect((await svc.verifySignatureOffChain(r.payment)).ok).toBe(true);
-      expect(provider.calls.filter(c => c === sel("eip712Domain()")).length).toBe(1);
+      expect((await verifyOp(svc, dto)).ok).toBe(true);
+      expect(count(provider, "eip712Domain()")).toBe(1);
       // Advance past the TTL (1h) → the cached entry is stale → chain re-read.
       nowMs += 60 * 60 * 1000 + 1;
-      expect((await svc.verifySignatureOffChain(r.payment)).ok).toBe(true);
-      expect(provider.calls.filter(c => c === sel("eip712Domain()")).length).toBe(2);
+      expect((await verifyOp(svc, dto)).ok).toBe(true);
+      expect(count(provider, "eip712Domain()")).toBe(2);
     });
 
-    it("coalesces concurrent lookups for one asset into a single RPC round", async () => {
+    it("shares a failure across concurrent waiters (one RPC round), and a later request retries", async () => {
       const wallet = ethers.Wallet.createRandom();
       const dto = await opEnvelope(wallet, "USD Coin", "2");
-      const provider = mockTokenProvider({
-        eip712Domain: { fields: "0x0f", name: "USD Coin", version: "2" },
-      });
+      const behavior: MockBehavior = {
+        eip712Domain: { code: "TIMEOUT", message: "request timed out" },
+        name: "USD Coin",
+        version: "2",
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
+      };
+      const provider = mockTokenProvider(behavior);
       const svc = makeOpService(provider);
-      const r = svc.normalize(dto as any);
-      if (!r.ok) throw new Error("normalize failed");
-      const [v1, v2] = await Promise.all([
-        svc.verifySignatureOffChain(r.payment),
-        svc.verifySignatureOffChain(r.payment),
-      ]);
-      expect(v1).toEqual({ ok: true, payer: wallet.address });
-      expect(v2).toEqual({ ok: true, payer: wallet.address });
-      expect(provider.calls.filter(c => c === sel("eip712Domain()")).length).toBe(1);
+      const [v1, v2] = await Promise.all([verifyOp(svc, dto), verifyOp(svc, dto)]);
+      for (const v of [v1, v2]) {
+        expect(v.ok).toBe(false);
+        if (!v.ok) expect(v.reason).toMatch(/TIMEOUT/);
+      }
+      expect(count(provider, "eip712Domain()")).toBe(1); // failure shared, not re-run per waiter
+      expect((svc as any).tokenDomainCache.size).toBe(0); // failure not cached
+      // A later request retries the lookup and succeeds once the token answers.
+      behavior.eip712Domain = { fields: "0x0f", name: "USD Coin", version: "2" };
+      const v3 = await verifyOp(svc, dto);
+      expect(v3).toEqual({ ok: true, payer: wallet.address });
     });
   });
 
@@ -959,6 +1026,72 @@ describe("X402FacilitatorService", () => {
       );
     });
 
+    it("accepts a receipt log built from RAW Foundry-cast values (independent of the production ABI encoding)", async () => {
+      const FROM = "0x1111111111111111111111111111111111111111";
+      const TO = "0x2222222222222222222222222222222222222222";
+      const ASSET = "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85";
+      const RAW_NONCE = "0x" + "33".repeat(32);
+      const amount = 1_000_000n;
+      // direct scheme → effective nonce = raw nonce; signature content is irrelevant
+      // to settle (it never re-verifies), only its hex shape matters.
+      const signature = await payer.signTypedData(
+        getX402FacilitatorDomain(CHAIN_ID, FACILITATOR),
+        X402_AUTH_TYPES as any,
+        {
+          from: FROM,
+          to: TO,
+          asset: ASSET,
+          amount,
+          maxFee: amount,
+          validBefore: BigInt(FUTURE),
+          nonce: RAW_NONCE,
+        }
+      );
+      const dto = {
+        x402Version: 2,
+        paymentPayload: {
+          x402Version: 2,
+          payload: {
+            signature,
+            authorization: {
+              from: FROM,
+              to: TO,
+              value: amount.toString(),
+              validAfter: "0",
+              validBefore: FUTURE.toString(),
+              nonce: RAW_NONCE,
+            },
+          },
+        },
+        paymentRequirements: {
+          scheme: "exact",
+          network: `eip155:${CHAIN_ID}`,
+          asset: ASSET,
+          amount: amount.toString(),
+          payTo: TO,
+          maxTimeoutSeconds: 3600,
+          extra: { settlement: "direct", maxFee: amount.toString() },
+        },
+      };
+      // Raw log exactly as produced with Foundry cast (topics + data hand-assembled).
+      const rawLog = {
+        address: FACILITATOR,
+        topics: [
+          "0xecef7698217b345db7161a8d2ffa4e7109c3ca0fe6e64ca6627ee67be3e818fc",
+          "0x0000000000000000000000001111111111111111111111111111111111111111",
+          "0x0000000000000000000000002222222222222222222222222222222222222222",
+        ],
+        data: "0x0000000000000000000000000b2c639c533813f4aa9d7837caf62653d097ff8500000000000000000000000000000000000000000000000000000000000f424000000000000000000000000000000000000000000000000000000000000007d03333333333333333333333333333333333333333333333333333333333333333",
+      };
+      const svc = settleServiceWithReceipt({ status: 1, logs: [rawLog] });
+      const r = await svc.settle(dto as any);
+      expect(r.ok).toBe(true);
+      if (!r.ok) return;
+      expect(r.settlementId).toBe(
+        "0x9968c16ae8574d7e48f772f8cc0673347167983d8a57e518f61ebffe8cddb2ab"
+      );
+    });
+
     it("fails when a status-1 receipt has no X402PaymentSettled event", async () => {
       const svc = settleServiceWithReceipt({ status: 1, logs: [] });
       const d = await svc.settle((await directEnvelope()) as any);
@@ -1044,7 +1177,11 @@ describe("X402FacilitatorService", () => {
     it("parseMinAmounts: strict key canonicalization and value bounds", () => {
       // Unprefixed / ICAP forms rejected; key canonicalized via getAddress().toLowerCase().
       expect(parseMinAmounts(`${USDC.slice(2)}:5`)).toBeNull();
-      expect(parseMinAmounts(`XE7...icaptest:5`)).toBeNull();
+      // A VALID ICAP address (produced with ethers.getIcapAddress) is still rejected —
+      // only 0x + 40 hex keys are accepted.
+      const icap = ethers.getIcapAddress(USDC);
+      expect(icap.startsWith("XE")).toBe(true);
+      expect(parseMinAmounts(`${icap}:5`)).toBeNull();
       // Mixed-case with a broken EIP-55 checksum → rejected.
       const badChecksum = "0x0b2c639C533813f4Aa9D7837CAf62653d097Ff85";
       expect(parseMinAmounts(`${badChecksum}:5`)).toBeNull();
@@ -1053,6 +1190,8 @@ describe("X402FacilitatorService", () => {
       expect(parseMinAmounts(`${opUsdc}:7`)?.get(opUsdc.toLowerCase())).toBe(7n);
       // Duplicate assets after canonicalization → null.
       expect(parseMinAmounts(`${USDC}:5,${USDC.toLowerCase()}:6`)).toBeNull();
+      // Same with a checksummed address containing letters vs its all-lowercase form.
+      expect(parseMinAmounts(`${opUsdc}:5,${opUsdc.toLowerCase()}:6`)).toBeNull();
       // Values above 2^256-1 rejected; exactly 2^256-1 accepted.
       expect(parseMinAmounts(`${USDC}:${2n ** 256n}`)).toBeNull();
       expect(parseMinAmounts(`${USDC}:${2n ** 256n - 1n}`)?.get(USDC.toLowerCase())).toBe(

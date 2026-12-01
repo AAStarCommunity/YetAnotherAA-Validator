@@ -129,36 +129,49 @@ module reads the following OPTIONAL fields from `extra`:
 
 ### EIP-3009 token domain resolution (eip-3009 scheme only, /verify ONLY)
 
-An explicit **non-empty** `extra.name` / `extra.version` always wins (`""`
-counts as absent). For each field the request omits, the node resolves it **from
-chain** (never silently defaults to `"USDC"`/`"2"` — wrong e.g. for OP Mainnet
-USDC, whose domain is `"USD Coin"`/`"2"`), reading **only the missing
-field(s)**:
+An explicit **non-empty** `extra.name` / `extra.version` wins per field (`""`
+counts as absent). Unless **both** are supplied (then no chain read happens at
+all), the node performs **one request-independent chain lookup per asset** —
+never silently defaulting to `"USDC"`/`"2"` (wrong e.g. for OP Mainnet USDC,
+whose domain is `"USD Coin"`/`"2"`) — and caches the entry
+`{ name?, version?, separator?, expiresAt }` per lower-cased asset:
 
-1. ERC-5267 `eip712Domain()` on the token, used as **one unit** (never mixed
-   with `name()`/`version()`). The `fields` bitmap is decoded (bit0 name, bit1
-   version, bit2 chainId, bit3 verifyingContract, bit4 salt) and the result is
-   REJECTED with `unsupported EIP-712 domain for <asset>: …` if the salt bit is
-   set, extensions are non-empty, the version bit is unset (EIP-3009 domains
-   here must be name+version+chainId+verifyingContract), the
-   chainId/verifyingContract bits are unset, chainId ≠ this node's chain, or
-   verifyingContract ≠ the asset (case-insensitive). A declared field is used
-   as-is, but name/version must still be non-empty and ≤ 128 chars.
-   `eip712Domain()` reverting/not implemented falls back to step 2; a successful
-   call that fails these checks is a REJECT, not a fallback.
-2. Legacy path: `name()`/`version()` for the missing fields only. The candidate
-   domain `{name, version, chainId, asset}` is cross-checked against the token's
-   `DOMAIN_SEPARATOR()` when it exposes one — mismatch → reject; not available →
-   accept.
-3. else verify fails with
-   `cannot resolve EIP-712 domain for <asset>: supply extra.name/extra.version`.
+1. ERC-5267 `eip712Domain()`, used as **one unit** (never mixed with
+   `name()`/`version()`). It must report `fields === 0x0f` **exactly**
+   (name+version+chainId+verifyingContract; any other bitmap — salt bit,
+   reserved bits like `0x2f` — is rejected), no extensions, chainId = this
+   node's chain, verifyingContract = the asset (case-insensitive), and non-empty
+   name/version ≤ 128 chars. The entry's `separator` is
+   `hashDomain({name, version, chainId, asset})`.
+2. If `eip712Domain()` reverts (ethers code `CALL_EXCEPTION` = "method not
+   supported"): `name()`, `version()`, `DOMAIN_SEPARATOR()` are read in
+   parallel. A field whose call **reverted** is simply absent from the entry;
+   `separator` = the `DOMAIN_SEPARATOR()` value when it returned a 32-byte hex.
+   If name, version AND separator are all present but `hashDomain(...)` ≠
+   `DOMAIN_SEPARATOR()` → the whole lookup fails (`DOMAIN_SEPARATOR mismatch`).
 
-Successful resolutions are cached per lower-cased asset (chain-derived values
-only; explicit request fields are never cached) for a **1-hour TTL**, bounded at
-256 entries (oldest evicted; concurrent lookups for one asset share a single
-in-flight RPC round); failures are never cached. Resolution happens **only in
-the verify path** — settle does not read the token domain and adds no RPC for
-it.
+Error classes: a revert on any read means "method not supported" (field absent /
+legacy fallback). **Any other error** on **any** read (timeout, NETWORK_ERROR,
+SERVER_ERROR, BAD_DATA, …) fails the whole lookup with
+`cannot resolve EIP-712 domain for <asset>: <short reason>` and caches nothing.
+
+Per request: `name = extra.name ?? entry.name`,
+`version = extra.version ?? entry.version`; if either is still missing, verify
+fails with
+`cannot resolve EIP-712 domain for <asset>: supply extra.name/extra.version`.
+When `entry.separator` is known, **every** request's candidate domain must
+reproduce it (`hashDomain(candidate) === separator`, checked cold, warm, and
+shared alike) — otherwise `EIP-712 domain mismatch for <asset>`. When a request
+supplies **both** `extra.name` and `extra.version`, verify reads neither the
+chain nor the cache, so its verdict never depends on cache state; the token
+re-checks the signature on-chain at settle.
+
+Successful lookups are cached for a **1-hour TTL** (entry replaced wholesale on
+refresh), bounded at 256 entries (oldest evicted at insert); concurrent lookups
+for one asset share a single in-flight RPC round (a failure reaches all current
+waiters and is not cached, so a later request retries). Resolution happens
+**only in the verify path** — settle does not read the token domain and adds no
+RPC for it.
 
 `permit2` is rejected by the **shared scheme guard**
 (`rejectUnsupportedScheme`), which both `/verify` and `/settle` funnel through
