@@ -171,10 +171,11 @@ chain nor the cache, so its verdict never depends on cache state; the token
 re-checks the signature on-chain at settle.
 
 Successful lookups that yield a `separator` are cached for a **1-hour TTL**; an
-entry without one is used for that request only and never cached, so a
-misclassified RPC error cannot switch off the separator check for later
-requests. Cached entries are replaced wholesale on refresh and bounded at 256
-entries (oldest evicted at insert); concurrent lookups for one asset share a
+entry without one, or one reached because `eip712Domain()` failed with an error
+that is not a recognisable revert, is used for that request only and never
+cached, so a misclassified RPC error cannot switch off the separator check for
+later requests. Cached entries are replaced wholesale on refresh and bounded at
+256 entries (oldest evicted at insert); concurrent lookups for one asset share a
 single in-flight RPC round (a failure reaches all current waiters and is not
 cached, so a later request retries). Resolution happens **only in the verify
 path** — settle does not read the token domain and adds no RPC for it.

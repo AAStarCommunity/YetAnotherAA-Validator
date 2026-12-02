@@ -775,6 +775,32 @@ describe("X402FacilitatorService", () => {
       expect(v).toEqual({ ok: true, payer: wallet.address });
     });
 
+    it("does not cache a legacy result reached through an ambiguous eip712Domain() error (#481 review F1)", async () => {
+      const wallet = ethers.Wallet.createRandom();
+      const behavior: any = {
+        eip712Domain: {
+          code: "CALL_EXCEPTION",
+          data: null,
+          rpcMessage: "upstream timeout",
+          rpcCode: -32603,
+        },
+        name: "USD Coin",
+        version: "revert",
+        domainSeparator: USDC_OP_DOMAIN_SEPARATOR,
+      };
+      const provider = mockTokenProvider(behavior);
+      const svc = makeOpService(provider);
+      // version() reverts and the request supplies none → rejected, and nothing pinned.
+      const first = await verifyOp(svc, await opEnvelope(wallet, "USD Coin", "2"));
+      expect(first.ok).toBe(false);
+      expect((svc as any).tokenDomainCache.size).toBe(0);
+      // RPC recovers: eip712Domain() now answers with the full 0x0f domain.
+      behavior.eip712Domain = { name: "USD Coin", version: "2" };
+      const second = await verifyOp(svc, await opEnvelope(wallet, "USD Coin", "2"));
+      expect(second).toEqual({ ok: true, payer: wallet.address });
+      expect(count(provider, "eip712Domain()")).toBe(2);
+    });
+
     it("accepts revert data '0x' as a genuine revert (legacy fallback still works)", async () => {
       const wallet = ethers.Wallet.createRandom();
       const provider = mockTokenProvider({
@@ -1063,6 +1089,8 @@ describe("X402FacilitatorService", () => {
   describe("computeSettlementId / settle result (#480 item 4)", () => {
     const facilitatorIface = new ethers.Interface(X402_FACILITATOR_ABI);
 
+    const OTHER_ADDR = ethers.getAddress("0x" + "88".repeat(20));
+
     /** Encode an X402PaymentSettled log exactly as the contract would emit it. */
     function settledLog(
       from: string,
@@ -1238,6 +1266,19 @@ describe("X402FacilitatorService", () => {
         status: 1,
         logs: [settledLog(payer.address, PAY_TO, APNTS, 999_999n, 2_000n, NONCE)],
       });
+      const d = await svc.settle((await directEnvelope()) as any);
+      expect(d.ok).toBe(false);
+      if (d.ok) return;
+      expect(d.reason).toMatch(/no matching X402PaymentSettled event/);
+    });
+
+    // #481 review F2: each of from / to / asset alone mismatching must fail.
+    it.each([
+      ["from", () => settledLog(OTHER_ADDR, PAY_TO, APNTS, 1_000_000n, 2_000n, NONCE)],
+      ["to", () => settledLog(payer.address, OTHER_ADDR, APNTS, 1_000_000n, 2_000n, NONCE)],
+      ["asset", () => settledLog(payer.address, PAY_TO, OTHER_ADDR, 1_000_000n, 2_000n, NONCE)],
+    ])("fails when only the event's %s does not match the payment", async (_field, log) => {
+      const svc = settleServiceWithReceipt({ status: 1, logs: [log()] });
       const d = await svc.settle((await directEnvelope()) as any);
       expect(d.ok).toBe(false);
       if (d.ok) return;

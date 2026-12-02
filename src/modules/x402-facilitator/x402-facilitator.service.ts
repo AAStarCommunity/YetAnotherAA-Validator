@@ -61,6 +61,8 @@ interface TokenDomainEntry {
   version?: string;
   separator?: string;
   expiresAt: number;
+  /** Set when the legacy path was taken on an ambiguous eip712Domain() error: use once, never cache. */
+  uncacheable?: true;
 }
 
 /**
@@ -487,7 +489,8 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       };
     }
     const domain = getEip3009TokenDomain(tokenName, tokenVersion, this.chainId, p.asset);
-    // When the chain told us the domain hash, EVERY request's candidate domain must
+    // When the chain told us the domain hash, every request that resolved from chain
+    // (i.e. did not supply both extra.name and extra.version) must
     // reproduce it (cold, warm, or shared) — catches a wrong explicit name/version.
     if (entry?.separator !== undefined) {
       let candidate: string;
@@ -534,7 +537,10 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
         // DOMAIN_SEPARATOR(), or a read misclassified as a revert) is used for this
         // request only, so an error misclassification can never switch off the
         // separator check for later requests.
-        if (r.ok && r.entry.separator !== undefined) this.insertTokenDomainCache(key, r.entry);
+        // Nor an entry reached through an ambiguous eip712Domain() error (#481 review F1):
+        // a rate limit / upstream timeout must not pin a legacy result for an hour.
+        if (r.ok && r.entry.separator !== undefined && !r.entry.uncacheable)
+          this.insertTokenDomainCache(key, r.entry);
         return r;
       } finally {
         this.tokenDomainInFlight.delete(key);
@@ -588,13 +594,17 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
 
     // --- ERC-5267 path: eip712Domain() as ONE unit (never mixed with name()/version()).
     let raw: unknown;
+    let ambiguousFallback = false;
     try {
       raw = await token.eip712Domain();
     } catch (e) {
-      // Any CALL_EXCEPTION (revert or not) → legacy path: it is safe because the
-      // legacy result is separator-checked per request and only cached with a separator.
+      // Any CALL_EXCEPTION → legacy path (also catches a wrapped real revert that
+      // isRevert() cannot see). The legacy result is separator-checked per request;
+      // when the error was NOT a recognisable revert (rate limit, upstream timeout)
+      // it is used for this request only and never cached.
       if ((e as { code?: unknown })?.code !== "CALL_EXCEPTION") return fail(shortError(e));
-      raw = undefined; // reverted / not implemented → legacy path below
+      ambiguousFallback = !isRevert(e);
+      raw = undefined;
     }
     if (raw !== undefined) {
       // Decoded-field access is wrapped: ethers may defer decoding errors to it.
@@ -686,6 +696,7 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
         ...(version !== undefined ? { version } : {}),
         ...(separator !== undefined ? { separator } : {}),
         expiresAt,
+        ...(ambiguousFallback ? { uncacheable: true as const } : {}),
       },
     };
   }
