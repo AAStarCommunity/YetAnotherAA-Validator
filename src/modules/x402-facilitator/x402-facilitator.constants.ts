@@ -65,11 +65,29 @@ export const X402_FACILITATOR_ABI = [
   "function x402NonceKey(address asset,address from,bytes32 nonce) pure returns (bytes32)",
   "function facilitatorFeeBPS() view returns (uint256)",
   "function version() pure returns (string)",
+  // Emitted by _payoutX402 on every successful settlement; /settle requires a
+  // matching log in the mined receipt before reporting success (#480 review B).
+  "event X402PaymentSettled(address indexed from, address indexed to, address asset, uint256 amount, uint256 fee, bytes32 nonce)",
 ] as const;
 
 /** Minimal ERC-1271 ABI for the optional on-chain smart-account signature fallback in verify. */
 export const ERC1271_ABI = [
   "function isValidSignature(bytes32 hash,bytes signature) view returns (bytes4)",
+] as const;
+
+/**
+ * ERC-5267 `eip712Domain()` plus the ERC-20 `name()`/`version()` metadata reads and the
+ * OZ-style `DOMAIN_SEPARATOR()` cross-check, used to resolve an EIP-3009 token's EIP-712
+ * domain from chain when the request does not carry `extra.name`/`extra.version`
+ * (#480 item 2). One request-independent lookup per asset: eip712Domain() first,
+ * validated as ONE unit with fields === 0x0f exactly; on revert (CALL_EXCEPTION),
+ * name()/version()/DOMAIN_SEPARATOR() in parallel, a reverted field being absent.
+ */
+export const TOKEN_DOMAIN_ABI = [
+  "function eip712Domain() view returns (bytes1 fields, string name, string version, uint256 chainId, address verifyingContract, bytes32 salt, uint256[] extensions)",
+  "function name() view returns (string)",
+  "function version() view returns (string)",
+  "function DOMAIN_SEPARATOR() view returns (bytes32)",
 ] as const;
 
 /** EIP-1271 magic value returned by `isValidSignature` for a valid signature. */
@@ -172,6 +190,72 @@ export function computeEip3009Nonce(to: string, maxFee: bigint, salt: string): s
 }
 
 /**
+ * Mirror X402Facilitator's settlement id (#480 item 4):
+ *   settlementId = keccak256(abi.encode(address from, address to, address asset, uint256 amount, bytes32 nonce))
+ * where `nonce` is the EFFECTIVE nonce (direct: raw nonce; eip-3009: the derived
+ * keccak256(to, maxFee, salt) — exactly `effectiveNonce(p)`) and `to` is the final
+ * recipient (payTo). Must stay byte-identical to Solidity `abi.encode(address,address,address,uint256,bytes32)`.
+ */
+export function computeSettlementId(
+  from: string,
+  to: string,
+  asset: string,
+  amount: bigint,
+  nonce: string
+): string {
+  return ethers.keccak256(
+    ethers.AbiCoder.defaultAbiCoder().encode(
+      ["address", "address", "address", "uint256", "bytes32"],
+      [from, to, asset, amount, nonce]
+    )
+  );
+}
+
+/**
+ * Parse X402_MIN_AMOUNTS ("<assetAddress>:<integer base units>,…") into a canonical
+ * lower-cased asset → minimum map (#480 item 5). Returns null when ANY entry is
+ * malformed — the caller fails closed on null. Empty/unset → empty map (no minimum).
+ *
+ * Strict rules (round-2 review): addresses must be `0x` + 40 hex (ICAP / unprefixed
+ * forms rejected) and are canonicalized with `ethers.getAddress`; duplicate assets
+ * (after canonicalization) are rejected; values above 2^256-1 are rejected; a
+ * non-empty raw value that yields zero entries (e.g. ",") is rejected. A single
+ * trailing comma after valid entries stays accepted.
+ */
+export function parseMinAmounts(raw: string | undefined): Map<string, bigint> | null {
+  const out = new Map<string, bigint>();
+  if (!raw) return out;
+  const entries = raw.split(",");
+  let parsed = 0;
+  for (let i = 0; i < entries.length; i++) {
+    const trimmed = entries[i].trim();
+    if (trimmed.length === 0) {
+      // Only a single trailing comma after at least one valid entry is tolerated.
+      if (i === entries.length - 1 && parsed > 0) continue;
+      return null;
+    }
+    const sep = trimmed.lastIndexOf(":");
+    if (sep <= 0 || sep === trimmed.length - 1) return null;
+    const addr = trimmed.slice(0, sep).trim();
+    const amountStr = trimmed.slice(sep + 1).trim();
+    if (!/^0x[0-9a-fA-F]{40}$/.test(addr) || !/^\d+$/.test(amountStr)) return null;
+    let canonical: string;
+    try {
+      canonical = ethers.getAddress(addr).toLowerCase();
+    } catch {
+      return null; // invalid EIP-55 checksum
+    }
+    if (out.has(canonical)) return null; // duplicate asset after canonicalization
+    const amount = BigInt(amountStr);
+    if (amount > 2n ** 256n - 1n) return null;
+    out.set(canonical, amount);
+    parsed++;
+  }
+  if (parsed === 0) return null; // non-empty raw value yielding zero entries (e.g. ",")
+  return out;
+}
+
+/**
  * AAStar Sepolia defaults (v5.4.1-rc.1, per issue #130). All overridable via env so
  * a community operator can point the module at a different deployment without code
  * changes. The two default supported assets are xPNTs variants settled via the
@@ -194,4 +278,4 @@ export type VerifyResult = { ok: true; payer: string } | { ok: false; reason: st
 
 /** Discriminated result of an on-chain settle attempt. */
 export type SettleResult =
-  { ok: true; txHash: string; payer: string } | { ok: false; reason: string };
+  { ok: true; txHash: string; payer: string; settlementId: string } | { ok: false; reason: string };

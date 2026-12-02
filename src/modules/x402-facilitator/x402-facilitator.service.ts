@@ -15,6 +15,9 @@ import {
   getEip3009TokenDomain,
   computeX402NonceKey,
   computeEip3009Nonce,
+  computeSettlementId,
+  parseMinAmounts,
+  TOKEN_DOMAIN_ABI,
   rejectUnsupportedScheme,
   toNetworkId,
   type SettlementScheme,
@@ -39,8 +42,50 @@ export interface NormalizedPayment {
   nonce: string; // raw authorization nonce (direct path nonce, eip-3009 salt fallback)
   salt: string; // eip-3009 preimage; on-chain nonce = keccak256(to, maxFee, salt)
   signature: string;
-  tokenName: string; // EIP-3009 domain name (e.g. "USDC")
-  tokenVersion: string; // EIP-3009 domain version (e.g. "2")
+  // EIP-3009 domain name/version. OPTIONAL: an explicit non-empty paymentRequirements
+  // extra.name/extra.version wins per field; when either is absent the async verify
+  // path resolves the whole token domain from chain (one cached lookup per asset) —
+  // never silently defaults (#480 item 2).
+  tokenName?: string;
+  tokenVersion?: string;
+}
+
+/**
+ * Chain-resolved EIP-712 token-domain entry for one asset (#480 item 2), cached per
+ * lower-cased asset. `separator` is the domain hash every request's candidate domain
+ * must reproduce when known: computed from the ERC-5267 result, or the token's own
+ * `DOMAIN_SEPARATOR()` on the legacy path when it returned a 32-byte hex.
+ */
+interface TokenDomainEntry {
+  name?: string;
+  version?: string;
+  separator?: string;
+  expiresAt: number;
+  /** Set when the legacy path was taken on an ambiguous eip712Domain() error: use once, never cache. */
+  uncacheable?: true;
+}
+
+/**
+ * True only for a genuine contract revert ("method not supported"). ethers v6 maps
+ * EVERY eth_call JSON-RPC error to CALL_EXCEPTION — including transport failures
+ * such as `-32603 upstream timeout` (data null) — so the code alone is ambiguous.
+ * A revert carries revert data (hex string, possibly "0x") or a node message that
+ * says "revert" (e.g. `{code:3,message:"execution reverted"}` on OP RPCs).
+ */
+function isRevert(e: unknown): boolean {
+  const err = e as { code?: unknown; data?: unknown; info?: { error?: { message?: unknown } } };
+  if (err?.code !== "CALL_EXCEPTION") return false;
+  if (typeof err.data === "string" && /^0x[0-9a-fA-F]*$/.test(err.data)) return true;
+  const msg = err.info?.error?.message;
+  return typeof msg === "string" && /revert/i.test(msg);
+}
+
+/** Short reason from an ethers error: its `code` when present, else a trimmed message. */
+function shortError(e: unknown): string {
+  const code = (e as { code?: unknown })?.code;
+  if (typeof code === "string" && code.length > 0) return code;
+  const msg = e instanceof Error ? e.message : String(e);
+  return msg.length > 80 ? msg.slice(0, 80) + "..." : msg;
 }
 
 /**
@@ -82,11 +127,33 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
   private readonly supportedAssets: string[];
   private readonly feeBPS: number;
   private readonly now: () => number;
+  /** Per-asset minimum settle amounts (lower-cased asset → min base units); null = X402_MIN_AMOUNTS malformed → module disabled at bootstrap (fail closed). */
+  private readonly minAmountsRaw: string;
+  private readonly minAmounts: Map<string, bigint> | null;
 
   /** Live once bootstrap validates the operator key + RPC; null = disabled. */
   private wallet: ethers.Wallet | null = null;
   private contract: ethers.Contract | null = null;
   private provider: ethers.JsonRpcProvider | null = null;
+
+  /**
+   * Cache of chain-resolved EIP-712 token domains, keyed by lower-cased asset
+   * (#480 item 2). One REQUEST-INDEPENDENT chain lookup per asset produces the
+   * whole entry (never merged field-by-field); it expires after
+   * TOKEN_DOMAIN_CACHE_TTL_MS (1h, using the injected `now` seam) and is replaced
+   * wholesale on refresh. Bounded at MAX_TOKEN_DOMAIN_CACHE entries — enforced at
+   * insert by evicting the oldest. Only SUCCESSES are cached — a failure must be
+   * retryable (transient RPC error ≠ permanent absence).
+   */
+  private readonly tokenDomainCache = new Map<string, TokenDomainEntry>();
+  /** Coalesces concurrent chain lookups for the same asset into one RPC round. */
+  private readonly tokenDomainInFlight = new Map<
+    string,
+    Promise<{ ok: true; entry: TokenDomainEntry } | { ok: false; reason: string }>
+  >();
+  private static readonly MAX_TOKEN_DOMAIN_CACHE = 256;
+  private static readonly TOKEN_DOMAIN_CACHE_TTL_MS = 60 * 60 * 1000;
+  private static readonly MAX_DOMAIN_FIELD_LENGTH = 128;
 
   /** Serializes on-chain submissions so concurrent requests can't reuse a nonce. */
   private submitChain: Promise<unknown> = Promise.resolve();
@@ -107,6 +174,8 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       a.toLowerCase()
     );
     this.feeBPS = config.get<number>("x402FeeBPS") ?? 200;
+    this.minAmountsRaw = config.get<string>("x402MinAmounts") ?? "";
+    this.minAmounts = parseMinAmounts(this.minAmountsRaw);
     this.now = now ?? (() => Date.now());
 
     capabilityRegistry?.register({
@@ -119,6 +188,12 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
 
   onApplicationBootstrap(): void {
     if (!this.enabledByConfig) return;
+    if (this.minAmounts === null) {
+      this.logger.warn(
+        `x402: X402_MIN_AMOUNTS has a malformed entry (expected "<assetAddress>:<integer base units>", got "${this.minAmountsRaw}") — disabled`
+      );
+      return;
+    }
     if (!/^0x[0-9a-fA-F]{64}$/.test(this.operatorPk)) {
       this.logger.warn(
         "x402: X402_FACILITATOR_ENABLED=true but X402_OPERATOR_PK missing/invalid " +
@@ -186,6 +261,14 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
             feeBPS: this.feeBPS,
             facilitatorContract: this.facilitatorContract,
             operator: this.operatorAddress(),
+            // Advertised only when X402_MIN_AMOUNTS is configured (#480 item 5).
+            ...(this.minAmounts !== null && this.minAmounts.size > 0
+              ? {
+                  minAmounts: Object.fromEntries(
+                    [...this.minAmounts.entries()].map(([asset, min]) => [asset, min.toString()])
+                  ),
+                }
+              : {}),
           },
         },
       ],
@@ -313,13 +396,24 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
     const schemeReason = rejectUnsupportedScheme(scheme);
     if (schemeReason) return { ok: false, reason: schemeReason };
 
+    // Opt-in per-asset minimum settle amount (X402_MIN_AMOUNTS, #480 item 5). Enforced
+    // HERE so verify and settle reject identically; address compare is case-insensitive.
+    const assetChecksum = ethers.getAddress(asset as string);
+    const minAmount = this.minAmounts?.get(assetChecksum.toLowerCase());
+    if (minAmount !== undefined && amount < minAmount) {
+      return {
+        ok: false,
+        reason: `amount ${amount} below minimum ${minAmount} for asset ${assetChecksum}`,
+      };
+    }
+
     return {
       ok: true,
       payment: {
         scheme: scheme as SettlementScheme,
         from: ethers.getAddress(from as string),
         to: ethers.getAddress(to as string),
-        asset: ethers.getAddress(asset as string),
+        asset: assetChecksum,
         amount,
         maxFee,
         validAfter: BigInt(validAfterStr),
@@ -327,8 +421,11 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
         nonce,
         salt,
         signature,
-        tokenName: typeof extra.name === "string" ? (extra.name as string) : "USDC",
-        tokenVersion: typeof extra.version === "string" ? (extra.version as string) : "2",
+        // Explicit NON-EMPTY extra.name/extra.version win ("" counts as absent); when
+        // either is absent the async verify path resolves it from chain (#480 item 2).
+        tokenName: typeof extra.name === "string" && extra.name.length > 0 ? extra.name : undefined,
+        tokenVersion:
+          typeof extra.version === "string" && extra.version.length > 0 ? extra.version : undefined,
       },
     };
   }
@@ -369,7 +466,43 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       return { ok: false, reason: "Payment not yet valid (validAfter)" };
     }
     if (nowSec >= p.validBefore) return { ok: false, reason: "Payment expired (validBefore)" };
-    const domain = getEip3009TokenDomain(p.tokenName, p.tokenVersion, this.chainId, p.asset);
+    // Chain-correct token domain (#480 item 2): an explicit non-empty extra.name /
+    // extra.version wins per field; any still-missing field comes from ONE
+    // request-independent chain lookup per asset (cached, coalesced) — never
+    // silently defaulted to "USDC"/"2" (wrong e.g. for OP Mainnet USDC "USD Coin").
+    let tokenName = p.tokenName;
+    let tokenVersion = p.tokenVersion;
+    let entry: TokenDomainEntry | undefined;
+    if (tokenName === undefined || tokenVersion === undefined) {
+      const resolved = await this.resolveTokenDomain(p.asset);
+      if (!resolved.ok) return { ok: false, reason: resolved.reason };
+      entry = resolved.entry;
+      tokenName = tokenName ?? entry.name;
+      tokenVersion = tokenVersion ?? entry.version;
+    }
+    // Both fields explicit: no chain read and no cache read, so the verdict never
+    // depends on cache state; the token re-verifies the signature on-chain at settle.
+    if (tokenName === undefined || tokenVersion === undefined) {
+      return {
+        ok: false,
+        reason: `cannot resolve EIP-712 domain for ${p.asset}: supply extra.name/extra.version`,
+      };
+    }
+    const domain = getEip3009TokenDomain(tokenName, tokenVersion, this.chainId, p.asset);
+    // When the chain told us the domain hash, every request that resolved from chain
+    // (i.e. did not supply both extra.name and extra.version) must
+    // reproduce it (cold, warm, or shared) — catches a wrong explicit name/version.
+    if (entry?.separator !== undefined) {
+      let candidate: string;
+      try {
+        candidate = ethers.TypedDataEncoder.hashDomain(domain);
+      } catch {
+        return { ok: false, reason: `invalid EIP-712 domain for ${p.asset}` };
+      }
+      if (candidate.toLowerCase() !== entry.separator.toLowerCase()) {
+        return { ok: false, reason: `EIP-712 domain mismatch for ${p.asset}` };
+      }
+    }
     const value = {
       from: p.from,
       to: this.facilitatorContract,
@@ -379,6 +512,193 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       nonce: this.effectiveNonce(p),
     };
     return this.recoverOrErc1271(domain, RECEIVE_WITH_AUTH_TYPES, value, p.signature, p.from);
+  }
+
+  /**
+   * Resolve the EIP-712 token domain for `asset` (#480 item 2): a fresh cache entry
+   * when present, otherwise ONE chain lookup. Concurrent requests for the same
+   * asset await the same in-flight promise — a failure reaches every current waiter
+   * and is NOT cached, so a later request retries. The map entry is deleted when the
+   * promise settles (finally attached once, by the creator).
+   */
+  private async resolveTokenDomain(
+    asset: string
+  ): Promise<{ ok: true; entry: TokenDomainEntry } | { ok: false; reason: string }> {
+    const key = asset.toLowerCase();
+    const hit = this.peekTokenDomainCache(key);
+    if (hit) return { ok: true, entry: hit };
+    let pending = this.tokenDomainInFlight.get(key);
+    if (!pending) {
+      pending = this.fetchTokenDomain(asset);
+      this.tokenDomainInFlight.set(key, pending);
+      try {
+        const r = await pending;
+        // Cache only entries that carry a separator. An entry without one (no
+        // DOMAIN_SEPARATOR(), or a read misclassified as a revert) is used for this
+        // request only, so an error misclassification can never switch off the
+        // separator check for later requests.
+        // Nor an entry reached through an ambiguous eip712Domain() error (#481 review F1):
+        // a rate limit / upstream timeout must not pin a legacy result for an hour.
+        if (r.ok && r.entry.separator !== undefined && !r.entry.uncacheable)
+          this.insertTokenDomainCache(key, r.entry);
+        return r;
+      } finally {
+        this.tokenDomainInFlight.delete(key);
+      }
+    }
+    return pending;
+  }
+
+  /** Fresh (unexpired) cache entry, or undefined (expired entries are dropped). */
+  private peekTokenDomainCache(key: string): TokenDomainEntry | undefined {
+    const entry = this.tokenDomainCache.get(key);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= this.now()) {
+      this.tokenDomainCache.delete(key);
+      return undefined;
+    }
+    return entry;
+  }
+
+  /** Insert/replace wholesale; enforce the MAX bound at insert (evict oldest). */
+  private insertTokenDomainCache(key: string, entry: TokenDomainEntry): void {
+    this.tokenDomainCache.delete(key);
+    while (this.tokenDomainCache.size >= X402FacilitatorService.MAX_TOKEN_DOMAIN_CACHE) {
+      const oldest = this.tokenDomainCache.keys().next().value;
+      if (oldest === undefined) break;
+      this.tokenDomainCache.delete(oldest);
+    }
+    this.tokenDomainCache.set(key, entry);
+  }
+
+  /**
+   * ONE request-independent chain lookup producing the whole cache entry for
+   * `asset` (#480 item 2). ERC-5267 `eip712Domain()` is tried first and validated
+   * as ONE unit with `fields === 0x0f` EXACTLY (any other bitmap — incl. salt or
+   * reserved bits like 0x2f — is a reject, never a fallback). A revert
+   * (isRevert(): CALL_EXCEPTION with revert evidence = "method not supported") falls back to
+   * `name()`/`version()`/`DOMAIN_SEPARATOR()` read in parallel, where a reverted
+   * field is simply ABSENT from the entry. ANY other error on ANY read (timeout,
+   * NETWORK_ERROR, BAD_DATA, …) fails the whole lookup — nothing is cached.
+   */
+  private async fetchTokenDomain(
+    asset: string
+  ): Promise<{ ok: true; entry: TokenDomainEntry } | { ok: false; reason: string }> {
+    const fail = (reason: string): { ok: false; reason: string } => ({
+      ok: false,
+      reason: `cannot resolve EIP-712 domain for ${asset}: ${reason}`,
+    });
+    if (!this.provider) return fail("no RPC provider");
+    const token = new ethers.Contract(asset, TOKEN_DOMAIN_ABI, this.provider);
+    const expiresAt = this.now() + X402FacilitatorService.TOKEN_DOMAIN_CACHE_TTL_MS;
+
+    // --- ERC-5267 path: eip712Domain() as ONE unit (never mixed with name()/version()).
+    let raw: unknown;
+    let ambiguousFallback = false;
+    try {
+      raw = await token.eip712Domain();
+    } catch (e) {
+      // Any CALL_EXCEPTION → legacy path (also catches a wrapped real revert that
+      // isRevert() cannot see). The legacy result is separator-checked per request;
+      // when the error was NOT a recognisable revert (rate limit, upstream timeout)
+      // it is used for this request only and never cached.
+      if ((e as { code?: unknown })?.code !== "CALL_EXCEPTION") return fail(shortError(e));
+      ambiguousFallback = !isRevert(e);
+      raw = undefined;
+    }
+    if (raw !== undefined) {
+      // Decoded-field access is wrapped: ethers may defer decoding errors to it.
+      try {
+        const d = raw as {
+          fields: unknown;
+          name: unknown;
+          version: unknown;
+          chainId: unknown;
+          verifyingContract: unknown;
+          extensions: unknown;
+        };
+        const fields = Number(d.fields) & 0xff;
+        if (fields !== 0x0f)
+          return fail(`unsupported EIP-712 domain fields 0x${fields.toString(16)} (expected 0x0f)`);
+        const extensions = Array.isArray(d.extensions) ? d.extensions : [];
+        if (extensions.length > 0) return fail("unsupported EIP-712 domain: extensions present");
+        if (Number(d.chainId) !== this.chainId)
+          return fail(
+            `unsupported EIP-712 domain chainId ${d.chainId} != this node's chainId ${this.chainId}`
+          );
+        if (String(d.verifyingContract).toLowerCase() !== asset.toLowerCase())
+          return fail(
+            `unsupported EIP-712 domain verifyingContract ${d.verifyingContract} != asset ${asset}`
+          );
+        if (typeof d.name !== "string" || d.name.length === 0)
+          return fail("unsupported EIP-712 domain: empty name");
+        if (typeof d.version !== "string" || d.version.length === 0)
+          return fail("unsupported EIP-712 domain: empty version");
+        if (
+          d.name.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH ||
+          d.version.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH
+        )
+          return fail("unsupported EIP-712 domain: name/version longer than 128 characters");
+        return {
+          ok: true,
+          entry: {
+            name: d.name,
+            version: d.version,
+            separator: ethers.TypedDataEncoder.hashDomain({
+              name: d.name,
+              version: d.version,
+              chainId: this.chainId,
+              verifyingContract: asset,
+            }),
+            expiresAt,
+          },
+        };
+      } catch (e) {
+        return fail(shortError(e));
+      }
+    }
+
+    // --- Legacy path: eip712Domain() reverted → read all three in parallel.
+    const [nameR, versionR, sepR] = await Promise.allSettled([
+      token.name() as Promise<unknown>,
+      token.version() as Promise<unknown>,
+      token.DOMAIN_SEPARATOR() as Promise<unknown>,
+    ]);
+    for (const r of [nameR, versionR, sepR]) {
+      if (r.status === "rejected" && !isRevert(r.reason)) return fail(shortError(r.reason));
+    }
+    let name: string | undefined;
+    let version: string | undefined;
+    for (const [label, r] of [
+      ["name", nameR],
+      ["version", versionR],
+    ] as const) {
+      if (r.status !== "fulfilled") continue; // reverted → field absent from the entry
+      const v = r.value;
+      if (typeof v !== "string" || v.length === 0) return fail(`empty ${label}`);
+      if (v.length > X402FacilitatorService.MAX_DOMAIN_FIELD_LENGTH)
+        return fail(`${label} longer than 128 characters`);
+      if (label === "name") name = v;
+      else version = v;
+    }
+    let separator: string | undefined;
+    if (sepR.status === "fulfilled") {
+      const sep = sepR.value;
+      if (typeof sep === "string" && /^0x[0-9a-fA-F]{64}$/.test(sep)) separator = sep;
+    }
+    // No lookup-level name/version-vs-separator check: name() may be a display name
+    // that differs from the signing name, and a request may supply the correct one.
+    // The per-request candidate check in verifySignatureOffChain enforces the separator.
+    return {
+      ok: true,
+      entry: {
+        ...(name !== undefined ? { name } : {}),
+        ...(version !== undefined ? { version } : {}),
+        ...(separator !== undefined ? { separator } : {}),
+        expiresAt,
+        ...(ambiguousFallback ? { uncacheable: true as const } : {}),
+      },
+    };
   }
 
   /**
@@ -521,7 +841,44 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
       if (!receipt || receipt.status !== 1) {
         return { ok: false, reason: `settlement reverted (tx ${tx.hash})` };
       }
-      return { ok: true, txHash: tx.hash, payer: p.from };
+      // Prove the settlement happened: the mined receipt must contain an
+      // X402PaymentSettled event FROM the facilitator contract whose
+      // from/to/asset/amount/nonce match the normalized payment (to = payTo,
+      // nonce = effectiveNonce). A status-1 receipt without it is a failure (#480 review B).
+      const effNonce = this.effectiveNonce(p);
+      const iface = new ethers.Interface(X402_FACILITATOR_ABI);
+      let settled = false;
+      for (const log of receipt.logs) {
+        if (log.address.toLowerCase() !== this.facilitatorContract.toLowerCase()) continue;
+        let parsed: ethers.LogDescription | null;
+        try {
+          parsed = iface.parseLog({ topics: [...log.topics], data: log.data });
+        } catch {
+          continue;
+        }
+        if (!parsed || parsed.name !== "X402PaymentSettled") continue;
+        const a = parsed.args;
+        if (
+          (a.from as string).toLowerCase() === p.from.toLowerCase() &&
+          (a.to as string).toLowerCase() === p.to.toLowerCase() &&
+          (a.asset as string).toLowerCase() === p.asset.toLowerCase() &&
+          BigInt(a.amount as bigint) === p.amount &&
+          (a.nonce as string).toLowerCase() === effNonce.toLowerCase()
+        ) {
+          settled = true;
+          break;
+        }
+      }
+      if (!settled) {
+        return {
+          ok: false,
+          reason: `settlement tx ${tx.hash} mined but no matching X402PaymentSettled event`,
+        };
+      }
+      // settlementId mirrors the contract's keccak256(from,to,asset,amount,effectiveNonce)
+      // (#480 item 4); computed off-chain from the same normalized values — no extra RPC.
+      const settlementId = computeSettlementId(p.from, p.to, p.asset, p.amount, effNonce);
+      return { ok: true, txHash: tx.hash, payer: p.from, settlementId };
     } catch (e: unknown) {
       const msg =
         (e as { shortMessage?: string })?.shortMessage ??

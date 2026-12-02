@@ -78,7 +78,7 @@ node". The optional HMAC guard (§4) may pre-empt `/settle` with 402/400/403.
 { "isValid": false, "invalidReason": "Nonce already used" }
 
 // /settle → SettleResponse
-{ "success": true, "transaction": "0x…txhash", "network": "eip155:11155111", "payer": "0x…" }
+{ "success": true, "transaction": "0x…txhash", "network": "eip155:11155111", "payer": "0x…", "settlementId": "0x…" }
 { "success": false, "errorReason": "settlement reverted (tx 0x…)" }
 
 // /supported → FacilitatorSupported
@@ -92,12 +92,24 @@ node". The optional HMAC guard (§4) may pre-empt `/settle` with 402/400/403.
       "assets": ["0x696a73…", "0xe6579a…"],   // lower-cased xPNTs (direct)
       "feeBPS": 200,
       "facilitatorContract": "0xfe1DB01e…",
-      "operator": "0x…"
+      "operator": "0x…",
+      "minAmounts": { "0x0b2c…": "100000" }   // only present when X402_MIN_AMOUNTS is set
     }
   }],
   "extensions": []
 }
 ```
+
+`settlementId` in the `/settle` success body is
+`keccak256(abi.encode(from, payTo, asset, amount, effectiveNonce))` — the same
+value the `X402Facilitator` contract computes and returns, derived off-chain
+from the normalized payment (effective nonce per §2; no extra RPC on settle).
+Before reporting success, `/settle` also requires the mined receipt (status 1)
+to contain an `X402PaymentSettled(from, to, asset, amount, fee, nonce)` event
+**emitted by the facilitator contract** whose
+`from`/`to`/`asset`/`amount`/`nonce` match the normalized payment (`to` = payTo,
+`nonce` = effectiveNonce); otherwise it fails with
+`settlement tx <hash> mined but no matching X402PaymentSettled event`.
 
 ---
 
@@ -112,8 +124,61 @@ module reads the following OPTIONAL fields from `extra`:
 | `settlement` | `"direct"` \| `"eip-3009"` | auto: `asset ∈ X402_SUPPORTED_ASSETS` ? `direct` : `eip-3009` | which on-chain call                     |
 | `maxFee`     | decimal string             | `amount`                                                      | payer-approved fee cap (M-1)            |
 | `salt`       | `0x`+64 hex                | `authorization.nonce`                                         | EIP-3009 nonce preimage                 |
-| `name`       | string                     | `"USDC"`                                                      | EIP-712 token domain name (eip-3009)    |
-| `version`    | string                     | `"2"`                                                         | EIP-712 token domain version (eip-3009) |
+| `name`       | string                     | chain-resolved (see below)                                    | EIP-712 token domain name (eip-3009)    |
+| `version`    | string                     | chain-resolved (see below)                                    | EIP-712 token domain version (eip-3009) |
+
+### EIP-3009 token domain resolution (eip-3009 scheme only, /verify ONLY)
+
+An explicit **non-empty** `extra.name` / `extra.version` wins per field (`""`
+counts as absent). Unless **both** are supplied (then no chain read happens at
+all), the node performs **one request-independent chain lookup per asset** —
+never silently defaulting to `"USDC"`/`"2"` (wrong e.g. for OP Mainnet USDC,
+whose domain is `"USD Coin"`/`"2"`) — and caches the entry
+`{ name?, version?, separator?, expiresAt }` per lower-cased asset:
+
+1. ERC-5267 `eip712Domain()`, used as **one unit** (never mixed with
+   `name()`/`version()`). It must report `fields === 0x0f` **exactly**
+   (name+version+chainId+verifyingContract; any other bitmap — salt bit,
+   reserved bits like `0x2f` — is rejected), no extensions, chainId = this
+   node's chain, verifyingContract = the asset (case-insensitive), and non-empty
+   name/version ≤ 128 chars. The entry's `separator` is
+   `hashDomain({name, version, chainId, asset})`.
+2. If `eip712Domain()` fails with `CALL_EXCEPTION` (a revert, or an error ethers
+   cannot tell from one): `name()`, `version()`, `DOMAIN_SEPARATOR()` are read
+   in parallel. A field whose call **reverted** is simply absent from the entry;
+   `separator` = the `DOMAIN_SEPARATOR()` value when it returned a 32-byte hex.
+   `name()` may be a display name that differs from the signing name, so the
+   lookup does not compare them; the per-request check below does.
+
+Error classes: only a genuine revert means "method not supported" (field absent
+/ legacy fallback). ethers v6 reports every `eth_call` JSON-RPC error as
+`CALL_EXCEPTION`, so a revert is recognised by revert data (hex, possibly `0x`)
+or a node message containing "revert" (OP RPCs:
+`{code:3,message:"execution reverted"}`); e.g. `-32603 upstream timeout` is not
+a revert. **Any other error** on **any** read (timeout, NETWORK_ERROR,
+SERVER_ERROR, BAD_DATA, …) fails the whole lookup with
+`cannot resolve EIP-712 domain for <asset>: <short reason>` and caches nothing.
+
+Per request: `name = extra.name ?? entry.name`,
+`version = extra.version ?? entry.version`; if either is still missing, verify
+fails with
+`cannot resolve EIP-712 domain for <asset>: supply extra.name/extra.version`.
+When `entry.separator` is known, **every** request's candidate domain must
+reproduce it (`hashDomain(candidate) === separator`, checked cold, warm, and
+shared alike) — otherwise `EIP-712 domain mismatch for <asset>`. When a request
+supplies **both** `extra.name` and `extra.version`, verify reads neither the
+chain nor the cache, so its verdict never depends on cache state; the token
+re-checks the signature on-chain at settle.
+
+Successful lookups that yield a `separator` are cached for a **1-hour TTL**; an
+entry without one, or one reached because `eip712Domain()` failed with an error
+that is not a recognisable revert, is used for that request only and never
+cached, so a misclassified RPC error cannot switch off the separator check for
+later requests. Cached entries are replaced wholesale on refresh and bounded at
+256 entries (oldest evicted at insert); concurrent lookups for one asset share a
+single in-flight RPC round (a failure reaches all current waiters and is not
+cached, so a later request retries). Resolution happens **only in the verify
+path** — settle does not read the token domain and adds no RPC for it.
 
 `permit2` is rejected by the **shared scheme guard**
 (`rejectUnsupportedScheme`), which both `/verify` and `/settle` funnel through
@@ -149,9 +214,10 @@ EIP-712 domains:
 
 - **direct**:
   `name="X402Facilitator", version="1", verifyingContract = facilitator`.
-- **eip-3009**: the token's own domain (`name`/`version` from `extra`, default
-  USDC `"USDC"`/`"2"`), `verifyingContract = asset`, recipient `to` = the
-  facilitator contract (`receiveWithAuthorization` forces `msg.sender == to`).
+- **eip-3009**: the token's own domain (`name`/`version` from `extra` when
+  present, otherwise resolved from chain per §2), `verifyingContract = asset`,
+  recipient `to` = the facilitator contract (`receiveWithAuthorization` forces
+  `msg.sender == to`).
 
 `/verify` recovers EOA signatures off-chain and falls back to an on-chain
 **ERC-1271** `isValidSignature` check for AirAccount passkey / smart accounts,
@@ -230,7 +296,24 @@ X402_RPC_URL=https://…          # falls back to ETH_RPC_URL
 X402_AUTH_ENABLED=true
 X402_AUTH_SECRET=<32-byte random>
 X402_AUTH_TTL_MS=300000
+# Optional per-asset MINIMUM settle amounts: "<assetAddress>:<integer base units>,…".
+# Unset/empty → no minimum. A malformed entry fails the x402 module CLOSED at startup.
+# Addresses must be 0x + 40 hex (canonicalized, duplicates rejected); values ≤ 2^256-1;
+# a non-empty value yielding zero entries (e.g. ",") is malformed. One trailing comma OK.
+X402_MIN_AMOUNTS=0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85:100000
 ```
+
+With `X402_MIN_AMOUNTS` set, `/verify` and `/settle` both reject (identically,
+in `normalize`) any payment whose `amount` is below the configured minimum for
+its asset (address compare case-insensitive):
+`amount <amount> below minimum <min> for asset <asset>`. Parsing is strict: keys
+must be `0x` + 40 hex addresses (ICAP / unprefixed rejected) and are
+canonicalized via `getAddress().toLowerCase()`; duplicate assets after
+canonicalization, values above 2^256-1, and a non-empty raw value that yields
+zero entries (e.g. `","`) are all malformed → the module fails closed at
+bootstrap. A single trailing comma after valid entries is accepted. Configured
+minima are advertised in `/supported` `extra.minAmounts` as
+`{ "<lowercased asset>": "<min>" }`.
 
 | Default asset | Token | Sepolia address                              | Scheme   |
 | ------------- | ----- | -------------------------------------------- | -------- |
