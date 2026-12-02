@@ -150,14 +150,20 @@ whose domain is `"USD Coin"`/`"2"`) — and caches the entry
    `name()` may be a display name that differs from the signing name, so the
    lookup does not compare them; the per-request check below does.
 
-Error classes: only a genuine revert means "method not supported" (field absent
-/ legacy fallback). ethers v6 reports every `eth_call` JSON-RPC error as
+Error classes. ethers v6 reports every `eth_call` JSON-RPC error as
 `CALL_EXCEPTION`, so a revert is recognised by revert data (hex, possibly `0x`)
 or a node message containing "revert" (OP RPCs:
 `{code:3,message:"execution reverted"}`); e.g. `-32603 upstream timeout` is not
-a revert. **Any other error** on **any** read (timeout, NETWORK_ERROR,
-SERVER_ERROR, BAD_DATA, …) fails the whole lookup with
-`cannot resolve EIP-712 domain for <asset>: <short reason>` and caches nothing.
+a revert.
+
+- `eip712Domain()`: any `CALL_EXCEPTION` takes the legacy path. When it was not
+  a recognisable revert, the legacy result is used for that request only and
+  never cached. Any other error code fails the lookup.
+- Legacy reads (`name()`, `version()`, `DOMAIN_SEPARATOR()`): a recognisable
+  revert leaves that field absent; **any other error** (timeout, NETWORK_ERROR,
+  SERVER_ERROR, BAD_DATA, a non-revert `CALL_EXCEPTION`, …) fails the whole
+  lookup with `cannot resolve EIP-712 domain for <asset>: <short reason>` and
+  caches nothing.
 
 Per request: `name = extra.name ?? entry.name`,
 `version = extra.version ?? entry.version`; if either is still missing, verify

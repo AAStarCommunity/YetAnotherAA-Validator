@@ -575,11 +575,13 @@ export class X402FacilitatorService implements OnApplicationBootstrap {
    * ONE request-independent chain lookup producing the whole cache entry for
    * `asset` (#480 item 2). ERC-5267 `eip712Domain()` is tried first and validated
    * as ONE unit with `fields === 0x0f` EXACTLY (any other bitmap — incl. salt or
-   * reserved bits like 0x2f — is a reject, never a fallback). A revert
-   * (isRevert(): CALL_EXCEPTION with revert evidence = "method not supported") falls back to
-   * `name()`/`version()`/`DOMAIN_SEPARATOR()` read in parallel, where a reverted
-   * field is simply ABSENT from the entry. ANY other error on ANY read (timeout,
-   * NETWORK_ERROR, BAD_DATA, …) fails the whole lookup — nothing is cached.
+   * reserved bits like 0x2f — is a reject, never a fallback). Any CALL_EXCEPTION
+   * from it falls back to `name()`/`version()`/`DOMAIN_SEPARATOR()` read in
+   * parallel; when that CALL_EXCEPTION was not a recognisable revert (isRevert()),
+   * the entry is marked uncacheable. Any other error code from eip712Domain() fails
+   * the lookup. On the legacy reads, a recognisable revert leaves that field ABSENT;
+   * any other error (timeout, NETWORK_ERROR, BAD_DATA, a non-revert CALL_EXCEPTION, …)
+   * fails the whole lookup — nothing is cached.
    */
   private async fetchTokenDomain(
     asset: string
